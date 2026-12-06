@@ -2,10 +2,9 @@
 import pandas as pd
 import streamlit as st
 import plotly.express as px
-from pathlib import Path
 
 from timestamp_validation import validate_timestamps
-from temporal_analysis import detect_temporal_conflicts
+from temporal_analysis import detect_temporal_conflicts, filter_events
 
 
 # -----------------------------------------
@@ -24,8 +23,6 @@ st.caption(
     "Evidence review • Chronological reconstruction"
 )
 
-SAMPLE = Path(__file__).parent / "data" / "sample_events.csv"
-
 
 # -----------------------------------------
 # 2. Upload dataset
@@ -36,8 +33,17 @@ uploaded = st.file_uploader(
     type=["csv"],
 )
 
+if uploaded is None:
+    st.info(
+        "Please upload a CSV file to begin timeline reconstruction.\n\n"
+        "**Required columns:** `event_id`, `source_type`, `event_description`, "
+        "`timestamp_original`, `timezone`  \n"
+        "**Optional columns:** `entity_key`, `notes`"
+    )
+    st.stop()
+
 try:
-    df = pd.read_csv(uploaded) if uploaded else pd.read_csv(SAMPLE)
+    df = pd.read_csv(uploaded)
 
 except Exception as e:
     st.error(f"Could not read CSV: {e}")
@@ -116,60 +122,7 @@ if "timezone_check" not in df.columns:
 
 
 # -----------------------------------------
-# 6. Highlight both events in an ordering pair
-# -----------------------------------------
-
-if "entity_key" in df.columns:
-
-    conflict_rows = df[
-        df["temporal_flag"] == "Potential ordering conflict"
-    ]
-
-    for idx, row in conflict_rows.iterrows():
-
-        entity = row["entity_key"]
-        access_time = row["timestamp_utc"]
-
-        if pd.isna(access_time):
-            continue
-
-        descriptions = (
-            df["event_description"]
-            .fillna("")
-            .astype(str)
-        )
-
-        creation_mask = (
-            (df["entity_key"] == entity)
-            & descriptions.str.contains(
-                r"\bcreat(?:e|ed|ion)\b",
-                case=False,
-                regex=True,
-            )
-            & df["timestamp_utc"].notna()
-            & (df["timestamp_utc"] > access_time)
-        )
-
-        for creation_idx in df.index[creation_mask]:
-
-            if (
-                df.at[creation_idx, "temporal_flag"]
-                == "No conflict detected"
-            ):
-
-                df.at[creation_idx, "temporal_flag"] = (
-                    "Related ordering conflict"
-                )
-
-                df.at[creation_idx, "temporal_reason"] = (
-                    "This creation event occurs after an access event "
-                    "for the same entity that was flagged for review. "
-                    "Review both source records."
-                )
-
-
-# -----------------------------------------
-# 7. Assign review categories
+# 6. Assign review categories
 # -----------------------------------------
 
 df["review_category"] = "Normal — parsed, not verified"
@@ -270,7 +223,147 @@ st.caption(
 
 
 # -----------------------------------------
-# 9. Styling for review tables
+# 9. Search and filtering
+# -----------------------------------------
+
+st.subheader("Search & Filter Events")
+
+utc_dates_series = df["timestamp_utc"].dropna().dt.date
+has_utc_dates = not utc_dates_series.empty
+min_utc_date = utc_dates_series.min() if has_utc_dates else None
+max_utc_date = utc_dates_series.max() if has_utc_dates else None
+
+
+def _reset_filters():
+    st.session_state["filter_event_id"] = ""
+    st.session_state["filter_description"] = ""
+    st.session_state["filter_sources"] = []
+    st.session_state["filter_categories"] = []
+    st.session_state["filter_entities"] = []
+    st.session_state["filter_date_enabled"] = False
+    if has_utc_dates:
+        st.session_state["filter_date_range"] = (min_utc_date, max_utc_date)
+
+
+if has_utc_dates and "filter_date_range" in st.session_state:
+    cur_range = st.session_state["filter_date_range"]
+    if (
+        not isinstance(cur_range, (list, tuple))
+        or len(cur_range) != 2
+        or cur_range[0] < min_utc_date
+        or cur_range[1] > max_utc_date
+    ):
+        st.session_state["filter_date_range"] = (min_utc_date, max_utc_date)
+
+f1, f2, f3 = st.columns([2, 3, 1])
+
+event_id_query = f1.text_input(
+    "Search Event ID",
+    placeholder="e.g. E016",
+    key="filter_event_id",
+)
+
+description_query = f2.text_input(
+    "Search Description",
+    placeholder="e.g. accessed, created, login",
+    key="filter_description",
+)
+
+f3.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+f3.button("Reset filters", on_click=_reset_filters, use_container_width=True)
+
+source_options = sorted(
+    {str(v).strip() for v in df["source_type"].dropna() if str(v).strip()}
+)
+category_options = [
+    c
+    for c in [
+        "Timestamp issue",
+        "Ordering conflict",
+        "Related event — review",
+        "Duplicate candidate",
+        "Normal — parsed, not verified",
+    ]
+    if c in set(df["review_category"])
+]
+entity_options = (
+    sorted(
+        {
+            str(v).strip()
+            for v in df["entity_key"].dropna()
+            if str(v).strip() and str(v).strip().lower() not in {"nan", "none", "nat"}
+        }
+    )
+    if "entity_key" in df.columns
+    else []
+)
+
+m1, m2, m3 = st.columns(3)
+
+selected_sources = m1.multiselect(
+    "Source type",
+    options=source_options,
+    key="filter_sources",
+)
+
+selected_categories = m2.multiselect(
+    "Review status",
+    options=category_options,
+    key="filter_categories",
+)
+
+selected_entities = m3.multiselect(
+    "Entity key",
+    options=entity_options,
+    key="filter_entities",
+    disabled=(len(entity_options) == 0),
+)
+
+start_date_filter = None
+end_date_filter = None
+
+if has_utc_dates:
+    d1, d2 = st.columns([1, 2])
+    date_filter_enabled = d1.checkbox(
+        "Filter by UTC date range",
+        key="filter_date_enabled",
+    )
+    if date_filter_enabled:
+        selected_dates = d2.date_input(
+            "UTC date range",
+            value=st.session_state.get(
+                "filter_date_range", (min_utc_date, max_utc_date)
+            ),
+            min_value=min_utc_date,
+            max_value=max_utc_date,
+            key="filter_date_range",
+        )
+        if isinstance(selected_dates, (list, tuple)):
+            if len(selected_dates) == 2:
+                start_date_filter, end_date_filter = selected_dates[0], selected_dates[1]
+            elif len(selected_dates) == 1:
+                start_date_filter = end_date_filter = selected_dates[0]
+        elif selected_dates is not None:
+            start_date_filter = end_date_filter = selected_dates
+        d2.caption("Note: UTC date filtering excludes records without a valid UTC timestamp.")
+
+filtered_df = filter_events(
+    df,
+    event_id_query=event_id_query,
+    description_query=description_query,
+    source_types=selected_sources,
+    review_categories=selected_categories,
+    entity_keys=selected_entities,
+    start_date=start_date_filter,
+    end_date=end_date_filter,
+)
+
+if len(filtered_df) != len(df):
+    st.info(f"Showing {len(filtered_df):,} of {len(df):,} events matching active filters.")
+
+
+# -----------------------------------------
+# 10. Styling for review tables
 # -----------------------------------------
 
 def highlight_review(row):
@@ -330,28 +423,31 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-display_df = df.copy()
+display_df = filtered_df.copy()
 
-display_df["timestamp_utc"] = (
-    display_df["timestamp_utc"].astype(str)
-)
-
-MAX_DISPLAY_ROWS = 1000
-
-display_preview = display_df.head(MAX_DISPLAY_ROWS)
-
-st.dataframe(
-    display_preview.style.apply(highlight_review, axis=1),
-    use_container_width=True,
-    hide_index=True,
-)
-
-if len(display_df) > MAX_DISPLAY_ROWS:
-    st.info(
-        f"Showing {MAX_DISPLAY_ROWS:,} of "
-        f"{len(display_df):,} events. "
-        "All events are still processed by the analysis."
+if display_df.empty:
+    st.info("No events match the current search and filter criteria.")
+else:
+    display_df["timestamp_utc"] = (
+        display_df["timestamp_utc"].astype(str)
     )
+
+    MAX_DISPLAY_ROWS = 1000
+
+    display_preview = display_df.head(MAX_DISPLAY_ROWS)
+
+    st.dataframe(
+        display_preview.style.apply(highlight_review, axis=1),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    if len(display_df) > MAX_DISPLAY_ROWS:
+        st.info(
+            f"Showing {MAX_DISPLAY_ROWS:,} of "
+            f"{len(display_df):,} events. "
+            "All events are still processed by the analysis."
+        )
 
 
 # -----------------------------------------
@@ -480,8 +576,8 @@ def show_timeline(
 
 # A. Timeline using verified timezone information
 
-utc_valid = df[
-    df["timestamp_utc"].notna()
+utc_valid = filtered_df[
+    filtered_df["timestamp_utc"].notna()
 ].copy()
 
 if not utc_valid.empty:
@@ -497,11 +593,12 @@ if not utc_valid.empty:
 
 # B. Separate timeline for parsed timestamps with unknown timezone
 
-if "timestamp_local" in df.columns:
+local_valid = pd.DataFrame()
+if "timestamp_local" in filtered_df.columns:
 
-    local_valid = df[
-        df["timestamp_local"].notna()
-        & df["timestamp_utc"].isna()
+    local_valid = filtered_df[
+        filtered_df["timestamp_local"].notna()
+        & filtered_df["timestamp_utc"].isna()
     ].copy()
 
     if not local_valid.empty:
@@ -525,16 +622,10 @@ if "timestamp_local" in df.columns:
 
 # C. Handle datasets without usable timestamps
 
-if (
-    utc_valid.empty
-    and (
-        "timestamp_local" not in df.columns
-        or df["timestamp_local"].notna().sum() == 0
-    )
-):
+if utc_valid.empty and local_valid.empty:
 
     st.warning(
-        "No parseable timestamps are available for the timeline."
+        "No parseable timestamps are available for the timeline under the current filters."
     )
 
 
@@ -544,8 +635,8 @@ if (
 
 st.subheader("⚠️ Events Requiring Review")
 
-flagged = df[
-    df["requires_review"]
+flagged = filtered_df[
+    filtered_df["requires_review"]
 ].copy()
 
 if flagged.empty:
