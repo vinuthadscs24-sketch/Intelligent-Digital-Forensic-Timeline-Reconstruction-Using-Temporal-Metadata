@@ -13,6 +13,7 @@ from temporal_analysis import (
     filter_events,
     generate_investigation_report,
 )
+from llm_summary import generate_verified_brief
 
 
 # -----------------------------------------
@@ -753,7 +754,108 @@ if not offsets_df.empty:
         st.dataframe(offsets_df, use_container_width=True, hide_index=True)
 
 # -----------------------------------------
-# 14. Export analysis results & report
+# 14. Constrained & verifiable LLM investigator brief
+# -----------------------------------------
+
+st.subheader("Constrained Investigator Brief (LLM + Verifier)")
+st.caption(
+    "The LLM only summarizes deterministic rule outputs and cannot set flags or modify timestamps. "
+    "Every cited event ID and claim is automatically checked against the dataset."
+)
+
+l1, l2, l3 = st.columns([2, 2, 2])
+provider_label = l1.selectbox(
+    "Summary provider",
+    options=[
+        "Offline Template (No API key)",
+        "Google Gemini API",
+        "OpenAI / Local Ollama",
+    ],
+    key="llm_provider_select",
+)
+provider_key_map = {
+    "Offline Template (No API key)": "deterministic",
+    "Google Gemini API": "gemini",
+    "OpenAI / Local Ollama": "openai",
+}
+selected_provider = provider_key_map[provider_label]
+
+api_key_input = l2.text_input(
+    "API key (optional; uses env var if blank)",
+    type="password",
+    disabled=(selected_provider == "deterministic"),
+    key="llm_api_key_input",
+)
+default_model = (
+    "gemini-2.5-flash"
+    if selected_provider == "gemini"
+    else ("gpt-4o-mini" if selected_provider == "openai" else "")
+)
+model_input = l3.text_input(
+    "Model name (optional)",
+    value=default_model,
+    disabled=(selected_provider == "deterministic"),
+    key="llm_model_input",
+)
+
+base_url_input = ""
+if selected_provider == "openai":
+    base_url_input = st.text_input(
+        "Chat completions endpoint",
+        value="https://api.openai.com/v1/chat/completions",
+        key="llm_base_url_input",
+    )
+
+brief_state_key = "_cached_llm_brief"
+brief_hash_key = "_cached_llm_brief_sha256"
+
+if st.button("Generate Investigator Brief", key="generate_brief_btn"):
+    st.session_state[brief_state_key] = generate_verified_brief(
+        df,
+        offsets_df=offsets_df,
+        provider=selected_provider,
+        api_key=api_key_input,
+        model=model_input,
+        base_url=base_url_input,
+    )
+    st.session_state[brief_hash_key] = file_sha256
+
+active_brief = (
+    st.session_state.get(brief_state_key)
+    if st.session_state.get(brief_hash_key) == file_sha256
+    else None
+)
+
+if active_brief is not None:
+    if active_brief["fallback_note"]:
+        st.info(active_brief["fallback_note"])
+
+    verification = active_brief["verification"]
+    if verification["passed"]:
+        st.success(
+            f"Verification PASSED (provider: `{active_brief['provider_used']}`) · "
+            f"Verified flagged IDs cited: {', '.join(verification['verified_flagged_ids']) or 'none'}"
+        )
+    else:
+        st.warning(
+            f"Verification WARNING (provider: `{active_brief['provider_used']}`): "
+            + " ".join(verification["warnings"])
+        )
+
+    if verification["cited_normal_ids"] and verification["passed"]:
+        st.info(
+            "Note: Summary also referenced unflagged event ID(s): "
+            + ", ".join(verification["cited_normal_ids"])
+        )
+
+    st.markdown(active_brief["summary_text"])
+
+    with st.expander("Inspect constrained prompt & JSON sent to LLM"):
+        st.code(active_brief["prompt"], language="text")
+
+
+# -----------------------------------------
+# 15. Export analysis results & report
 # -----------------------------------------
 
 st.subheader("Export Results & Report")
@@ -768,6 +870,14 @@ report_md = generate_investigation_report(
     source_name=uploaded.name,
     sha256_hex=file_sha256,
 )
+if active_brief is not None:
+    ver = active_brief["verification"]
+    report_md += (
+        "\n## Constrained Investigator Brief\n\n"
+        f"- **Provider:** `{active_brief['provider_used']}`\n"
+        f"- **Verification passed:** `{ver['passed']}`\n\n"
+        f"{active_brief['summary_text']}\n"
+    )
 
 e1, e2, e3 = st.columns(3)
 e1.download_button(

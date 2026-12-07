@@ -10,6 +10,7 @@
   - **Cross-source mismatches** (separating constant pairwise median clock drift across $\ge 3$ shared entities from isolated per-file anomalies).
   - **Duplicate candidates** (matching source, description, UTC timestamp, and entity).
 - Interactive search/filtering, UTC and unverified local-time Plotly timelines, dedicated review queue, and CSV/Markdown report exports.
+- **Constrained & verifiable LLM investigator brief** (`llm_summary.py`): summarizes *only* deterministic rule outputs (via Google Gemini API, OpenAI/local Ollama, or an offline deterministic template fallback) and automatically verifies every cited `event_id` and checks against overconfident tampering claims.
 - Offline ground-truth evaluation (`evaluate.py`) and EVTX-to-CSV helper (`tools/evtx_to_csv.py`).
 
 ## Run on Windows
