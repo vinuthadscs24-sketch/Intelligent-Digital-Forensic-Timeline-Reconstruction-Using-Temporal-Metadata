@@ -4,6 +4,7 @@ import pandas as pd
 
 _CREATION_PATTERN = r"\bcreat(?:e|ed|ion)\b"
 _ACCESS_PATTERN = r"\baccess(?:ed)?\b"
+_MODIFY_PATTERN = r"\bmodif(?:y|ied|ication)\b"
 _TIMESTOMP_PATTERN = (
     r"creation time (?:was )?changed|\btimestomp\b|"
     r"previouscreationutctime|newcreationutctime"
@@ -61,6 +62,52 @@ def _creation_mask(df: pd.DataFrame) -> pd.Series:
     return is_creation & ~is_timestomp_log
 
 
+def _build_creation_source_pairs(valid: pd.DataFrame) -> pd.DataFrame:
+    """Build vectorized (entity, source_a, source_b, diff_sec) pairs for shared creation events."""
+    if (
+        valid.empty
+        or "entity_key" not in valid.columns
+        or "source_type" not in valid.columns
+        or "timestamp_utc" not in valid.columns
+    ):
+        return pd.DataFrame()
+
+    clean_entity = _clean_entity_series(valid["entity_key"])
+    clean_source = valid["source_type"].fillna("").astype(str).str.strip()
+    creations = valid[
+        _creation_mask(valid) & clean_entity.notna() & (clean_source != "")
+    ].copy()
+    if creations.empty:
+        return pd.DataFrame()
+
+    creations["_clean_entity"] = clean_entity.loc[creations.index]
+    creations["_clean_source"] = clean_source.loc[creations.index]
+
+    per_entity_source = (
+        creations.groupby(["_clean_entity", "_clean_source"], as_index=False)["timestamp_utc"]
+        .min()
+    )
+    # Only keep entities observed in at least 2 distinct sources
+    source_counts = per_entity_source.groupby("_clean_entity")["_clean_source"].transform("count")
+    multi_source = per_entity_source[source_counts >= 2]
+    if multi_source.empty:
+        return pd.DataFrame()
+
+    pairs = multi_source.merge(
+        multi_source,
+        on="_clean_entity",
+        suffixes=("_a", "_b"),
+    )
+    pairs = pairs[pairs["_clean_source_a"] < pairs["_clean_source_b"]].copy()
+    if pairs.empty:
+        return pd.DataFrame()
+
+    pairs["diff_sec"] = (
+        pairs["timestamp_utc_b"] - pairs["timestamp_utc_a"]
+    ).dt.total_seconds()
+    return pairs
+
+
 def estimate_cross_source_offsets(
     df: pd.DataFrame,
     min_shared_entities: int = 3,
@@ -81,68 +128,49 @@ def estimate_cross_source_offsets(
         "offset_assumed_zero",
         "outlier_entities",
     ]
-    if (
-        df.empty
-        or "timestamp_utc" not in df.columns
-        or "entity_key" not in df.columns
-        or "source_type" not in df.columns
-    ):
+    if df.empty or "timestamp_utc" not in df.columns:
         return pd.DataFrame(columns=columns)
 
-    valid = df[df["timestamp_utc"].notna()].copy()
-    if valid.empty:
+    valid = df[df["timestamp_utc"].notna()]
+    pairs = _build_creation_source_pairs(valid)
+    if pairs.empty:
         return pd.DataFrame(columns=columns)
 
-    valid["_clean_entity"] = _clean_entity_series(valid["entity_key"])
-    valid["_clean_source"] = valid["source_type"].fillna("").astype(str).str.strip()
-    creations = valid[
-        _creation_mask(valid)
-        & valid["_clean_entity"].notna()
-        & (valid["_clean_source"] != "")
-    ]
-    if creations.empty:
-        return pd.DataFrame(columns=columns)
-
-    # Earliest creation timestamp per (entity, source)
-    per_entity_source = (
-        creations.groupby(["_clean_entity", "_clean_source"], as_index=False)["timestamp_utc"]
-        .min()
+    stats = (
+        pairs.groupby(["_clean_source_a", "_clean_source_b"], as_index=False)["diff_sec"]
+        .agg(shared_entities="count", median_offset_seconds="median")
+    )
+    stats["offset_assumed_zero"] = stats["shared_entities"] < min_shared_entities
+    stats["expected_offset_seconds"] = stats["median_offset_seconds"].where(
+        ~stats["offset_assumed_zero"], 0.0
     )
 
-    pair_diffs = {}
-    for entity, group in per_entity_source.groupby("_clean_entity"):
-        if len(group) < 2:
-            continue
-        rows = group.sort_values("_clean_source").to_dict("records")
-        for i in range(len(rows)):
-            for j in range(i + 1, len(rows)):
-                src_a = rows[i]["_clean_source"]
-                src_b = rows[j]["_clean_source"]
-                diff_sec = (rows[j]["timestamp_utc"] - rows[i]["timestamp_utc"]).total_seconds()
-                pair_diffs.setdefault((src_a, src_b), []).append((entity, diff_sec))
+    pairs_with_expected = pairs.merge(
+        stats[["_clean_source_a", "_clean_source_b", "expected_offset_seconds"]],
+        on=["_clean_source_a", "_clean_source_b"],
+        how="left",
+    )
+    pairs_with_expected["is_outlier"] = (
+        (pairs_with_expected["diff_sec"] - pairs_with_expected["expected_offset_seconds"]).abs()
+        > tolerance_seconds
+    )
+    outlier_counts = (
+        pairs_with_expected.groupby(["_clean_source_a", "_clean_source_b"], as_index=False)[
+            "is_outlier"
+        ]
+        .sum()
+        .rename(columns={"is_outlier": "outlier_entities"})
+    )
 
-    summary_rows = []
-    for (src_a, src_b), entries in sorted(pair_diffs.items()):
-        diffs = pd.Series([d for _, d in entries], dtype="float64")
-        median_offset = float(diffs.median())
-        assumed_zero = len(entries) < min_shared_entities
-        expected_offset = 0.0 if assumed_zero else median_offset
-        outliers = sum(
-            1 for _, diff_sec in entries if abs(diff_sec - expected_offset) > tolerance_seconds
-        )
-        summary_rows.append(
-            {
-                "source_a": src_a,
-                "source_b": src_b,
-                "shared_entities": len(entries),
-                "median_offset_seconds": round(median_offset, 3),
-                "expected_offset_seconds": round(expected_offset, 3),
-                "offset_assumed_zero": assumed_zero,
-                "outlier_entities": outliers,
-            }
-        )
-
-    return pd.DataFrame(summary_rows, columns=columns)
+    summary = stats.merge(
+        outlier_counts,
+        on=["_clean_source_a", "_clean_source_b"],
+        how="left",
+    ).rename(columns={"_clean_source_a": "source_a", "_clean_source_b": "source_b"})
+    summary["median_offset_seconds"] = summary["median_offset_seconds"].round(3)
+    summary["expected_offset_seconds"] = summary["expected_offset_seconds"].round(3)
+    summary["outlier_entities"] = summary["outlier_entities"].astype(int)
+    return summary.sort_values(["source_a", "source_b"])[columns].reset_index(drop=True)
 
 
 def detect_temporal_conflicts(
@@ -155,14 +183,16 @@ def detect_temporal_conflicts(
 
     Flags:
     - Timestamp manipulation indicator: logged creation-time modification (e.g., Sysmon Event ID 2).
-    - Potential ordering conflict: access event occurs before earliest creation for same entity.
-    - Related ordering conflict: creation event occurring after a flagged access event for same entity.
+    - Potential ordering conflict: access or modification occurs before earliest creation for same entity.
+    - Related ordering conflict: creation event occurring after a flagged access/modification for same entity.
     - Cross-source mismatch: creation timestamp deviates from pairwise cross-source clock offset.
     - Duplicate candidate: matching source, description, timestamp (and entity_key if present).
     """
     out = df.copy()
     out["temporal_flag"] = "No conflict detected"
     out["temporal_reason"] = ""
+    out["confidence"] = "None"
+    out["rule_id"] = ""
 
     if out.empty:
         return out
@@ -183,135 +213,169 @@ def detect_temporal_conflicts(
     combined_text = desc_series + " " + notes_series
     timestomp_mask = combined_text.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
 
-    for idx in out.index[timestomp_mask]:
-        delta_note = _extract_timestomp_delta_note(combined_text.at[idx])
-        out.at[idx, "temporal_flag"] = "Timestamp manipulation indicator"
-        out.at[idx, "temporal_reason"] = (
-            "Logged creation-time modification indicator detected."
-            f"{delta_note} Verify source event log and filesystem metadata."
-        )
+    if timestomp_mask.any():
+        for idx in out.index[timestomp_mask]:
+            delta_note = _extract_timestomp_delta_note(combined_text.at[idx])
+            out.at[idx, "temporal_flag"] = "Timestamp manipulation indicator"
+            out.at[idx, "temporal_reason"] = (
+                "Logged creation-time modification indicator detected."
+                f"{delta_note} Verify source event log and filesystem metadata."
+            )
+            out.at[idx, "confidence"] = "High"
+            out.at[idx, "rule_id"] = "RULE_TIMESTOMP_LOG"
 
     if "timestamp_utc" not in out.columns:
         return out
 
-    valid = out[out["timestamp_utc"].notna()].copy()
-    if valid.empty:
+    valid_mask = out["timestamp_utc"].notna()
+    if not valid_mask.any():
         return out
 
+    valid = out[valid_mask].copy()
+
     # --------------------------------------------------
-    # 2. Detect potential ordering conflicts & related creation events
-    # Only compare events with valid UTC timestamps and non-empty entity_key.
+    # 2. Vectorized ordering conflicts (access or modification before earliest creation)
     # --------------------------------------------------
     if "entity_key" in valid.columns:
         valid["_clean_entity"] = _clean_entity_series(valid["entity_key"])
+        valid_desc = valid["event_description"].fillna("").astype(str)
         valid_creation_mask = _creation_mask(valid)
-        valid_access_mask = (
-            valid["event_description"]
-            .fillna("")
-            .astype(str)
-            .str.contains(_ACCESS_PATTERN, case=False, regex=True)
-        )
+        valid_access_mask = valid_desc.str.contains(_ACCESS_PATTERN, case=False, regex=True)
+        valid_modify_mask = valid_desc.str.contains(_MODIFY_PATTERN, case=False, regex=True)
 
-        for entity, group in valid.dropna(subset=["_clean_entity"]).groupby("_clean_entity"):
-            creations = group[valid_creation_mask.loc[group.index]]
-            accesses = group[valid_access_mask.loc[group.index]]
+        has_entity = valid["_clean_entity"].notna()
+        creations = valid[valid_creation_mask & has_entity]
 
-            if creations.empty or accesses.empty:
-                continue
+        if not creations.empty:
+            earliest_creation_map = creations.groupby("_clean_entity")["timestamp_utc"].min()
+            earliest_creation_per_row = valid["_clean_entity"].map(earliest_creation_map)
 
-            earliest_creation = creations["timestamp_utc"].min()
-            flagged_access_times = []
+            unflagged_in_valid = out.loc[valid.index, "temporal_flag"] == "No conflict detected"
 
-            for idx, row in accesses.iterrows():
-                if row["timestamp_utc"] < earliest_creation:
-                    if out.at[idx, "temporal_flag"] == "No conflict detected":
-                        out.at[idx, "temporal_flag"] = "Potential ordering conflict"
-                        out.at[idx, "temporal_reason"] = (
-                            f"Access precedes the earliest recorded creation "
-                            f"for entity '{entity}'. Verify source semantics."
-                        )
-                    flagged_access_times.append(row["timestamp_utc"])
-
-            if flagged_access_times:
-                earliest_flagged_access = min(flagged_access_times)
-                for creation_idx, creation_row in creations.iterrows():
-                    if (
-                        creation_row["timestamp_utc"] > earliest_flagged_access
-                        and out.at[creation_idx, "temporal_flag"] == "No conflict detected"
-                    ):
-                        out.at[creation_idx, "temporal_flag"] = "Related ordering conflict"
-                        out.at[creation_idx, "temporal_reason"] = (
-                            "This creation event occurs after an access event "
-                            "for the same entity that was flagged for review. "
-                            "Review both source records."
-                        )
-
-        # --------------------------------------------------
-        # 3. Detect cross-source creation-time mismatches
-        # Separate constant clock drift (median across >=3 shared files)
-        # from isolated per-entity anomalies.
-        # --------------------------------------------------
-        offsets_df = estimate_cross_source_offsets(
-            valid,
-            min_shared_entities=min_shared_entities,
-            tolerance_seconds=cross_source_tolerance_seconds,
-        )
-        if not offsets_df.empty and "source_type" in valid.columns:
-            expected_by_pair = {
-                (r["source_a"], r["source_b"]): (
-                    r["expected_offset_seconds"],
-                    r["offset_assumed_zero"],
-                    r["shared_entities"],
-                )
-                for _, r in offsets_df.iterrows()
-            }
-
-            creations_valid = valid[
-                valid_creation_mask & valid["_clean_entity"].notna()
-            ].copy()
-            creations_valid["_clean_source"] = (
-                creations_valid["source_type"].fillna("").astype(str).str.strip()
+            access_conflict = (
+                valid_access_mask
+                & has_entity
+                & earliest_creation_per_row.notna()
+                & (valid["timestamp_utc"] < earliest_creation_per_row)
             )
-            creations_valid = creations_valid[creations_valid["_clean_source"] != ""]
+            modify_conflict = (
+                valid_modify_mask
+                & ~valid_access_mask
+                & has_entity
+                & earliest_creation_per_row.notna()
+                & (valid["timestamp_utc"] < earliest_creation_per_row)
+            )
 
-            for entity, group in creations_valid.groupby("_clean_entity"):
-                distinct_sources = sorted(group["_clean_source"].unique())
-                if len(distinct_sources) < 2:
-                    continue
+            access_assign_idx = valid.index[access_conflict & unflagged_in_valid]
+            if len(access_assign_idx) > 0:
+                out.loc[access_assign_idx, "temporal_flag"] = "Potential ordering conflict"
+                out.loc[access_assign_idx, "temporal_reason"] = (
+                    "Access precedes the earliest recorded creation for entity '"
+                    + valid.loc[access_assign_idx, "_clean_entity"].astype(str)
+                    + "'. Verify source semantics."
+                )
+                out.loc[access_assign_idx, "confidence"] = "Medium"
+                out.loc[access_assign_idx, "rule_id"] = "RULE_ORDER_ACCESS_BEFORE_CREATE"
 
-                by_src = {
-                    src: group[group["_clean_source"] == src]
-                    for src in distinct_sources
-                }
-                for i in range(len(distinct_sources)):
-                    for j in range(i + 1, len(distinct_sources)):
-                        src_a = distinct_sources[i]
-                        src_b = distinct_sources[j]
-                        expected_offset, assumed_zero, shared_n = expected_by_pair[(src_a, src_b)]
-                        ts_a = by_src[src_a]["timestamp_utc"].min()
-                        ts_b = by_src[src_b]["timestamp_utc"].min()
-                        diff_sec = (ts_b - ts_a).total_seconds()
-                        residual = abs(diff_sec - expected_offset)
+            modify_assign_idx = valid.index[modify_conflict & unflagged_in_valid]
+            if len(modify_assign_idx) > 0:
+                out.loc[modify_assign_idx, "temporal_flag"] = "Potential ordering conflict"
+                out.loc[modify_assign_idx, "temporal_reason"] = (
+                    "Modification precedes the earliest recorded creation for entity '"
+                    + valid.loc[modify_assign_idx, "_clean_entity"].astype(str)
+                    + "'. Verify source semantics."
+                )
+                out.loc[modify_assign_idx, "confidence"] = "Medium"
+                out.loc[modify_assign_idx, "rule_id"] = "RULE_ORDER_MODIFY_BEFORE_CREATE"
 
-                        if residual > cross_source_tolerance_seconds:
-                            offset_note = (
-                                "expected 0.0s (<3 shared entities)"
-                                if assumed_zero
-                                else f"expected ~{expected_offset:+.1f}s median offset across {shared_n} shared entities"
-                            )
-                            reason = (
-                                f"Cross-source creation time difference between {src_a} and {src_b} "
-                                f"for '{entity}' is {diff_sec:+.1f}s ({offset_note}). "
-                                "Compare both original sources."
-                            )
-                            for idx in list(by_src[src_a].index) + list(by_src[src_b].index):
-                                if out.at[idx, "temporal_flag"] == "No conflict detected":
-                                    out.at[idx, "temporal_flag"] = "Cross-source mismatch"
-                                    out.at[idx, "temporal_reason"] = reason
+            any_prior_conflict = access_conflict | modify_conflict
+            if any_prior_conflict.any():
+                earliest_flagged_map = (
+                    valid[any_prior_conflict]
+                    .groupby("_clean_entity")["timestamp_utc"]
+                    .min()
+                )
+                earliest_flagged_per_row = valid["_clean_entity"].map(earliest_flagged_map)
+                related_mask = (
+                    valid_creation_mask
+                    & has_entity
+                    & earliest_flagged_per_row.notna()
+                    & (valid["timestamp_utc"] > earliest_flagged_per_row)
+                    & (out.loc[valid.index, "temporal_flag"] == "No conflict detected")
+                )
+                related_idx = valid.index[related_mask]
+                if len(related_idx) > 0:
+                    out.loc[related_idx, "temporal_flag"] = "Related ordering conflict"
+                    out.loc[related_idx, "temporal_reason"] = (
+                        "This creation event occurs after an access or modification event "
+                        "for the same entity that was flagged for review. "
+                        "Review both source records."
+                    )
+                    out.loc[related_idx, "confidence"] = "Low"
+                    out.loc[related_idx, "rule_id"] = "RULE_ORDER_RELATED_CREATION"
+
+        # --------------------------------------------------
+        # 3. Vectorized cross-source creation-time mismatches
+        # --------------------------------------------------
+        pairs = _build_creation_source_pairs(valid)
+        if not pairs.empty:
+            offsets_df = estimate_cross_source_offsets(
+                valid,
+                min_shared_entities=min_shared_entities,
+                tolerance_seconds=cross_source_tolerance_seconds,
+            )
+            pairs_eval = pairs.merge(
+                offsets_df,
+                left_on=["_clean_source_a", "_clean_source_b"],
+                right_on=["source_a", "source_b"],
+                how="left",
+            )
+            pairs_eval["residual"] = (
+                pairs_eval["diff_sec"] - pairs_eval["expected_offset_seconds"]
+            ).abs()
+            anomalous = pairs_eval[pairs_eval["residual"] > cross_source_tolerance_seconds]
+
+            if not anomalous.empty:
+                creations_valid = valid[valid_creation_mask & has_entity].copy()
+                creations_valid["_clean_source"] = (
+                    creations_valid["source_type"].fillna("").astype(str).str.strip()
+                )
+                entity_source_index = {}
+                for (ent, src), grp in creations_valid.groupby(["_clean_entity", "_clean_source"]):
+                    entity_source_index[(ent, src)] = list(grp.index)
+
+                for _, row in anomalous.iterrows():
+                    ent = row["_clean_entity"]
+                    src_a = row["source_a"]
+                    src_b = row["source_b"]
+                    assumed_zero = bool(row["offset_assumed_zero"])
+                    shared_n = int(row["shared_entities"])
+                    expected_offset = float(row["expected_offset_seconds"])
+                    diff_sec = float(row["diff_sec"])
+
+                    offset_note = (
+                        "expected 0.0s (<3 shared entities)"
+                        if assumed_zero
+                        else f"expected ~{expected_offset:+.1f}s median offset across {shared_n} shared entities"
+                    )
+                    reason = (
+                        f"Cross-source creation time difference between {src_a} and {src_b} "
+                        f"for '{ent}' is {diff_sec:+.1f}s ({offset_note}). "
+                        "Compare both original sources."
+                    )
+                    conf = "Medium" if assumed_zero else "High"
+                    target_indices = entity_source_index.get((ent, src_a), []) + entity_source_index.get(
+                        (ent, src_b), []
+                    )
+                    for idx in target_indices:
+                        if out.at[idx, "temporal_flag"] == "No conflict detected":
+                            out.at[idx, "temporal_flag"] = "Cross-source mismatch"
+                            out.at[idx, "temporal_reason"] = reason
+                            out.at[idx, "confidence"] = conf
+                            out.at[idx, "rule_id"] = "RULE_CROSS_SOURCE_OFFSET"
 
     # --------------------------------------------------
-    # 4. Detect duplicate candidates
-    # Ignore rows with missing UTC timestamps.
+    # 4. Vectorized duplicate candidate detection
     # --------------------------------------------------
     base_duplicate_columns = [
         "source_type",
@@ -330,16 +394,86 @@ def detect_temporal_conflicts(
             subset=duplicate_columns,
             keep=False,
         )
-
-        for idx in comparable.index[duplicate_mask]:
-            if out.at[idx, "temporal_flag"] == "No conflict detected":
-                out.at[idx, "temporal_flag"] = "Duplicate candidate"
-                out.at[idx, "temporal_reason"] = (
-                    "Matching source, description, timestamp and entity. "
-                    "Check original records before concluding duplication."
-                )
+        dup_assign_idx = comparable.index[
+            duplicate_mask & (out.loc[comparable.index, "temporal_flag"] == "No conflict detected")
+        ]
+        if len(dup_assign_idx) > 0:
+            out.loc[dup_assign_idx, "temporal_flag"] = "Duplicate candidate"
+            out.loc[dup_assign_idx, "temporal_reason"] = (
+                "Matching source, description, timestamp and entity. "
+                "Check original records before concluding duplication."
+            )
+            out.loc[dup_assign_idx, "confidence"] = "Low"
+            out.loc[dup_assign_idx, "rule_id"] = "RULE_DUPLICATE_CANDIDATE"
 
     return out
+
+
+def generate_investigation_report(
+    df: pd.DataFrame,
+    offsets_df: pd.DataFrame | None = None,
+    source_name: str = "uploaded.csv",
+    sha256_hex: str = "",
+) -> str:
+    """Generate a structured Markdown investigation summary report without claiming tampering proof."""
+    total = len(df)
+    valid_utc = int(df["timestamp_utc"].notna().sum()) if "timestamp_utc" in df.columns else 0
+    ts_issues = (
+        int((df["timestamp_status"] != "OK").sum()) if "timestamp_status" in df.columns else 0
+    )
+    flagged = (
+        df[df["requires_review"]]
+        if "requires_review" in df.columns
+        else df[df.get("temporal_flag", pd.Series("", index=df.index)) != "No conflict detected"]
+    )
+
+    lines = [
+        "# Digital Forensic Timeline Investigation Report (Prototype)",
+        "",
+        f"- **Source file:** `{source_name}`",
+    ]
+    if sha256_hex:
+        lines.append(f"- **Input SHA-256:** `{sha256_hex}`")
+    lines.extend(
+        [
+            f"- **Total events processed:** {total}",
+            f"- **Events with valid UTC timestamps:** {valid_utc}",
+            f"- **Timestamp validation issues:** {ts_issues}",
+            f"- **Total events requiring review:** {len(flagged)}",
+            "",
+            "> **Note:** Flags indicate rule-based temporal anomalies or metadata issues for investigator review. They do not establish tampering or malicious intent on their own.",
+            "",
+        ]
+    )
+
+    if offsets_df is not None and not offsets_df.empty:
+        lines.append("## Estimated Cross-Source Clock Offsets")
+        lines.append("")
+        for _, r in offsets_df.iterrows():
+            lines.append(
+                f"- `{r['source_a']}` vs `{r['source_b']}`: "
+                f"shared={r['shared_entities']}, median={r['median_offset_seconds']}s, "
+                f"expected={r['expected_offset_seconds']}s, outliers={r['outlier_entities']}"
+            )
+        lines.append("")
+
+    lines.append("## Events Requiring Review")
+    lines.append("")
+    if flagged.empty:
+        lines.append("No events were flagged by the current rules.")
+    else:
+        for _, row in flagged.head(200).iterrows():
+            eid = row.get("event_id", "")
+            cat = row.get("review_category", row.get("temporal_flag", ""))
+            conf = row.get("confidence", "")
+            reason = row.get("temporal_reason") or row.get("timestamp_status", "")
+            orig = row.get("timestamp_original", "")
+            tz = row.get("timezone", "")
+            lines.append(
+                f"- **{eid}** [{cat} | Confidence: {conf}] (`{orig}` {tz}): {reason}"
+            )
+
+    return "\n".join(lines) + "\n"
 
 
 def filter_events(

@@ -1,4 +1,7 @@
 
+import hashlib
+import io
+
 import pandas as pd
 import streamlit as st
 import plotly.express as px
@@ -8,6 +11,7 @@ from temporal_analysis import (
     detect_temporal_conflicts,
     estimate_cross_source_offsets,
     filter_events,
+    generate_investigation_report,
 )
 
 
@@ -47,7 +51,9 @@ if uploaded is None:
     st.stop()
 
 try:
-    df = pd.read_csv(uploaded)
+    raw_bytes = uploaded.getvalue()
+    file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    raw_df = pd.read_csv(io.BytesIO(raw_bytes))
 
 except Exception as e:
     st.error(f"Could not read CSV: {e}")
@@ -66,7 +72,7 @@ required = {
     "timezone",
 }
 
-missing = required - set(df.columns)
+missing = required - set(raw_df.columns)
 
 if missing:
     st.error(
@@ -75,44 +81,47 @@ if missing:
     )
     st.stop()
 
-
-df["timestamp_original"] = (
-    df["timestamp_original"]
-    .fillna("")
-    .astype(str)
-    .str.strip()
-)
-
-df["timezone"] = (
-    df["timezone"]
-    .fillna("")
-    .astype(str)
-    .str.strip()
-)
+st.caption(f"Evidence file: `{uploaded.name}` · SHA-256: `{file_sha256}`")
 
 
 # -----------------------------------------
-# 4. Validate timestamps
+# 4 & 5. Validate timestamps & detect conflicts (cached per uploaded file hash)
 # -----------------------------------------
 
-try:
-    df = validate_timestamps(df)
+cached_hash = st.session_state.get("_cached_file_sha256")
+if cached_hash == file_sha256 and "_cached_processed_df" in st.session_state:
+    df = st.session_state["_cached_processed_df"]
+else:
+    work_df = raw_df.copy()
+    work_df["timestamp_original"] = (
+        work_df["timestamp_original"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+    )
 
-except Exception as e:
-    st.error(f"Timestamp validation failed: {e}")
-    st.stop()
+    work_df["timezone"] = (
+        work_df["timezone"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+    )
 
+    try:
+        work_df = validate_timestamps(work_df)
+    except Exception as e:
+        st.error(f"Timestamp validation failed: {e}")
+        st.stop()
 
-# -----------------------------------------
-# 5. Detect temporal conflicts
-# -----------------------------------------
+    try:
+        work_df = detect_temporal_conflicts(work_df)
+    except Exception as e:
+        st.error(f"Temporal analysis failed: {e}")
+        st.stop()
 
-try:
-    df = detect_temporal_conflicts(df)
-
-except Exception as e:
-    st.error(f"Temporal analysis failed: {e}")
-    st.stop()
+    st.session_state["_cached_file_sha256"] = file_sha256
+    st.session_state["_cached_processed_df"] = work_df
+    df = work_df
 
 
 if "temporal_flag" not in df.columns:
@@ -743,6 +752,46 @@ if not offsets_df.empty:
         )
         st.dataframe(offsets_df, use_container_width=True, hide_index=True)
 
+# -----------------------------------------
+# 14. Export analysis results & report
+# -----------------------------------------
+
+st.subheader("Export Results & Report")
+
+export_all_df = df.copy()
+if "timestamp_utc" in export_all_df.columns:
+    export_all_df["timestamp_utc"] = export_all_df["timestamp_utc"].astype(str)
+export_flagged_df = export_all_df[export_all_df["requires_review"]].copy()
+report_md = generate_investigation_report(
+    df,
+    offsets_df=offsets_df,
+    source_name=uploaded.name,
+    sha256_hex=file_sha256,
+)
+
+e1, e2, e3 = st.columns(3)
+e1.download_button(
+    "Download all events (CSV)",
+    data=export_all_df.to_csv(index=False).encode("utf-8"),
+    file_name="forensic_timeline_results.csv",
+    mime="text/csv",
+    use_container_width=True,
+)
+e2.download_button(
+    "Download flagged events (CSV)",
+    data=export_flagged_df.to_csv(index=False).encode("utf-8"),
+    file_name="forensic_flagged_events.csv",
+    mime="text/csv",
+    use_container_width=True,
+)
+e3.download_button(
+    "Download investigation report (MD)",
+    data=report_md.encode("utf-8"),
+    file_name="forensic_investigation_report.md",
+    mime="text/markdown",
+    use_container_width=True,
+)
+
 with st.expander("How to interpret the findings"):
 
     st.markdown(
@@ -753,7 +802,7 @@ with st.expander("How to interpret the findings"):
         - **Timestamp manipulation indicator:** A log record explicitly reports
           a creation-time modification (e.g., Sysmon Event ID 2).
 
-        - **Ordering conflict:** An access event precedes the earliest
+        - **Ordering conflict:** An access or modification event precedes the earliest
           recorded creation event for the same entity.
 
         - **Related event:** The corresponding creation event is also
