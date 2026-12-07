@@ -3,7 +3,7 @@ E001,normal,Valid timestamp; baseline event
 E002,normal,Valid timestamp; baseline event
 E003,normal,Valid timestamp; baseline event
 E004,normal,Valid timestamp; plausible file activity
-E005,normal,Valid timestamp; baseline event
+E005,duplicate_candidate,Matches E019 on source/description/timestamp/entity; both require duplicate-candidate review
 E006,normal,Valid timestamp; baseline event
 E007,normal,Valid timestamp; baseline event
 E008,normal,Valid timestamp; plausible file activity
