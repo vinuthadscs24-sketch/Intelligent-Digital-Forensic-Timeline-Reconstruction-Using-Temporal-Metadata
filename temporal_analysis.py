@@ -9,7 +9,14 @@ _TIMESTOMP_PATTERN = (
     r"creation time (?:was )?changed|\btimestomp\b|"
     r"previouscreationutctime|newcreationutctime"
 )
+_CLOCK_CHANGE_PATTERN = (
+    r"system time was changed|clock(?: time)? (?:was )?changed|"
+    r"event id 4616|\b4616\b|ntp time jump|system clock adjusted"
+)
+_NTFS_SI_PATTERN = r"\$STANDARD_INFORMATION|\$SI\b|\bSI_CREATION\b"
+_NTFS_FN_PATTERN = r"\$FILE_NAME|\$FN\b|\bFN_CREATION\b"
 _EMPTY_ENTITY_TOKENS = {"", "nan", "none", "nat"}
+_EPOCH_CUTOFF_UTC = pd.Timestamp("1970-01-02 00:00:00", tz="UTC")
 _TIMESTAMP_SNIPPET_RE = re.compile(
     r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?"
 )
@@ -55,11 +62,12 @@ def _extract_timestomp_delta_note(text: str) -> str:
 
 
 def _creation_mask(df: pd.DataFrame) -> pd.Series:
-    """Return boolean mask of creation events, excluding creation-time-changed audit logs."""
+    """Return boolean mask of creation events, excluding audit/clock-change logs."""
     descriptions = df["event_description"].fillna("").astype(str)
     is_creation = descriptions.str.contains(_CREATION_PATTERN, case=False, regex=True)
     is_timestomp_log = descriptions.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
-    return is_creation & ~is_timestomp_log
+    is_clock_log = descriptions.str.contains(_CLOCK_CHANGE_PATTERN, case=False, regex=True)
+    return is_creation & ~is_timestomp_log & ~is_clock_log
 
 
 def _build_creation_source_pairs(valid: pd.DataFrame) -> pd.DataFrame:
@@ -87,7 +95,6 @@ def _build_creation_source_pairs(valid: pd.DataFrame) -> pd.DataFrame:
         creations.groupby(["_clean_entity", "_clean_source"], as_index=False)["timestamp_utc"]
         .min()
     )
-    # Only keep entities observed in at least 2 distinct sources
     source_counts = per_entity_source.groupby("_clean_entity")["_clean_source"].transform("count")
     multi_source = per_entity_source[source_counts >= 2]
     if multi_source.empty:
@@ -177,16 +184,22 @@ def detect_temporal_conflicts(
     df,
     min_shared_entities: int = 3,
     cross_source_tolerance_seconds: float = 2.0,
+    near_duplicate_tolerance_seconds: float = 5.0,
+    reference_time=None,
+    future_tolerance_hours: float = 24.0,
 ):
     """
     Detect rule-based temporal inconsistencies on records with valid UTC timestamps.
 
     Flags:
-    - Timestamp manipulation indicator: logged creation-time modification (e.g., Sysmon Event ID 2).
+    - Timestamp manipulation indicator: logged creation-time modification or NTFS $SI < $FN creation.
+    - Clock-change anchor: logged system clock change event (e.g., Windows Event ID 4616).
+    - Epoch/future anomaly: Unix epoch-zero timestamp or timestamp past reference acquisition time.
     - Potential ordering conflict: access or modification occurs before earliest creation for same entity.
     - Related ordering conflict: creation event occurring after a flagged access/modification for same entity.
     - Cross-source mismatch: creation timestamp deviates from pairwise cross-source clock offset.
     - Duplicate candidate: matching source, description, timestamp (and entity_key if present).
+    - Near-duplicate candidate: matching source, description, entity within `near_duplicate_tolerance_seconds`.
     """
     out = df.copy()
     out["temporal_flag"] = "No conflict detected"
@@ -197,9 +210,6 @@ def detect_temporal_conflicts(
     if out.empty:
         return out
 
-    # --------------------------------------------------
-    # 1. Detect logged timestamp manipulation indicators (e.g., Sysmon Event ID 2)
-    # --------------------------------------------------
     desc_series = (
         out["event_description"].fillna("").astype(str)
         if "event_description" in out.columns
@@ -210,9 +220,18 @@ def detect_temporal_conflicts(
         if "notes" in out.columns
         else pd.Series("", index=out.index)
     )
+    source_series = (
+        out["source_type"].fillna("").astype(str)
+        if "source_type" in out.columns
+        else pd.Series("", index=out.index)
+    )
     combined_text = desc_series + " " + notes_series
-    timestomp_mask = combined_text.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
+    combined_with_source = combined_text + " " + source_series
 
+    # --------------------------------------------------
+    # 1. Logged timestamp manipulation indicators (e.g., Sysmon Event ID 2)
+    # --------------------------------------------------
+    timestomp_mask = combined_text.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
     if timestomp_mask.any():
         for idx in out.index[timestomp_mask]:
             delta_note = _extract_timestomp_delta_note(combined_text.at[idx])
@@ -224,6 +243,22 @@ def detect_temporal_conflicts(
             out.at[idx, "confidence"] = "High"
             out.at[idx, "rule_id"] = "RULE_TIMESTOMP_LOG"
 
+    # --------------------------------------------------
+    # 2. System clock-change anchors (e.g., Event ID 4616)
+    # --------------------------------------------------
+    clock_change_mask = combined_text.str.contains(
+        _CLOCK_CHANGE_PATTERN, case=False, regex=True
+    ) & (out["temporal_flag"] == "No conflict detected")
+    if clock_change_mask.any():
+        clock_idx = out.index[clock_change_mask]
+        out.loc[clock_idx, "temporal_flag"] = "Clock-change anchor"
+        out.loc[clock_idx, "temporal_reason"] = (
+            "Logged system clock change anchor detected. Compare nearby events "
+            "before and after this time for clock-jump effects."
+        )
+        out.loc[clock_idx, "confidence"] = "Medium"
+        out.loc[clock_idx, "rule_id"] = "RULE_CLOCK_CHANGE_ANCHOR"
+
     if "timestamp_utc" not in out.columns:
         return out
 
@@ -234,22 +269,97 @@ def detect_temporal_conflicts(
     valid = out[valid_mask].copy()
 
     # --------------------------------------------------
-    # 2. Vectorized ordering conflicts (access or modification before earliest creation)
+    # 3. Epoch-zero and future-dated timestamps
     # --------------------------------------------------
+    unflagged_valid = out.loc[valid.index, "temporal_flag"] == "No conflict detected"
+    epoch_mask = (valid["timestamp_utc"] <= _EPOCH_CUTOFF_UTC) & unflagged_valid
+    if epoch_mask.any():
+        epoch_idx = valid.index[epoch_mask]
+        out.loc[epoch_idx, "temporal_flag"] = "Epoch/future anomaly"
+        out.loc[epoch_idx, "temporal_reason"] = (
+            "Timestamp is at or near the Unix epoch (1970-01-01), which commonly "
+            "indicates an uninitialized or zeroed metadata field."
+        )
+        out.loc[epoch_idx, "confidence"] = "Medium"
+        out.loc[epoch_idx, "rule_id"] = "RULE_EPOCH_ZERO_TIMESTAMP"
+
+    ref_ts = (
+        pd.Timestamp(reference_time)
+        if reference_time is not None
+        else pd.Timestamp.now("UTC")
+    )
+    if ref_ts.tzinfo is None:
+        ref_ts = ref_ts.tz_localize("UTC")
+    else:
+        ref_ts = ref_ts.tz_convert("UTC")
+    future_cutoff = ref_ts + pd.Timedelta(hours=future_tolerance_hours)
+
+    unflagged_valid = out.loc[valid.index, "temporal_flag"] == "No conflict detected"
+    future_mask = (valid["timestamp_utc"] > future_cutoff) & unflagged_valid
+    if future_mask.any():
+        future_idx = valid.index[future_mask]
+        out.loc[future_idx, "temporal_flag"] = "Epoch/future anomaly"
+        out.loc[future_idx, "temporal_reason"] = (
+            f"Timestamp occurs after reference time ({ref_ts.strftime('%Y-%m-%d %H:%M:%S UTC')}). "
+            "Verify system clock or timezone offset."
+        )
+        out.loc[future_idx, "confidence"] = "Medium"
+        out.loc[future_idx, "rule_id"] = "RULE_FUTURE_TIMESTAMP"
+
+    # --------------------------------------------------
+    # 4. NTFS $STANDARD_INFORMATION vs $FILE_NAME creation check
+    # --------------------------------------------------
+    ntfs_flagged_entities = set()
     if "entity_key" in valid.columns:
         valid["_clean_entity"] = _clean_entity_series(valid["entity_key"])
-        valid_desc = valid["event_description"].fillna("").astype(str)
         valid_creation_mask = _creation_mask(valid)
-        valid_access_mask = valid_desc.str.contains(_ACCESS_PATTERN, case=False, regex=True)
-        valid_modify_mask = valid_desc.str.contains(_MODIFY_PATTERN, case=False, regex=True)
-
         has_entity = valid["_clean_entity"].notna()
-        creations = valid[valid_creation_mask & has_entity]
 
+        valid_text_src = combined_with_source.loc[valid.index]
+        is_si = valid_text_src.str.contains(_NTFS_SI_PATTERN, case=False, regex=True)
+        is_fn = valid_text_src.str.contains(_NTFS_FN_PATTERN, case=False, regex=True)
+
+        si_creations = valid[valid_creation_mask & has_entity & is_si & ~is_fn]
+        fn_creations = valid[valid_creation_mask & has_entity & is_fn & ~is_si]
+
+        if not si_creations.empty and not fn_creations.empty:
+            fn_min_map = fn_creations.groupby("_clean_entity")["timestamp_utc"].min()
+            si_fn_time = si_creations["_clean_entity"].map(fn_min_map)
+            si_mismatch_mask = si_fn_time.notna() & (si_creations["timestamp_utc"] < si_fn_time)
+
+            for idx in si_creations.index[si_mismatch_mask]:
+                ent = valid.at[idx, "_clean_entity"]
+                ntfs_flagged_entities.add(ent)
+                if out.at[idx, "temporal_flag"] == "No conflict detected":
+                    out.at[idx, "temporal_flag"] = "Timestamp manipulation indicator"
+                    out.at[idx, "temporal_reason"] = (
+                        f"NTFS $STANDARD_INFORMATION creation time precedes $FILE_NAME creation time "
+                        f"for entity '{ent}'; potential silent timestomping indicator."
+                    )
+                    out.at[idx, "confidence"] = "High"
+                    out.at[idx, "rule_id"] = "RULE_NTFS_SI_FN_MISMATCH"
+
+        # --------------------------------------------------
+        # 5. Vectorized ordering conflicts (access or modification before earliest creation)
+        # --------------------------------------------------
+        valid_desc = valid["event_description"].fillna("").astype(str)
+        is_clock_valid = valid_desc.str.contains(_CLOCK_CHANGE_PATTERN, case=False, regex=True)
+        is_ts_valid = valid_desc.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
+        valid_access_mask = (
+            valid_desc.str.contains(_ACCESS_PATTERN, case=False, regex=True)
+            & ~is_clock_valid
+            & ~is_ts_valid
+        )
+        valid_modify_mask = (
+            valid_desc.str.contains(_MODIFY_PATTERN, case=False, regex=True)
+            & ~is_clock_valid
+            & ~is_ts_valid
+        )
+
+        creations = valid[valid_creation_mask & has_entity]
         if not creations.empty:
             earliest_creation_map = creations.groupby("_clean_entity")["timestamp_utc"].min()
             earliest_creation_per_row = valid["_clean_entity"].map(earliest_creation_map)
-
             unflagged_in_valid = out.loc[valid.index, "temporal_flag"] == "No conflict detected"
 
             access_conflict = (
@@ -315,7 +425,7 @@ def detect_temporal_conflicts(
                     out.loc[related_idx, "rule_id"] = "RULE_ORDER_RELATED_CREATION"
 
         # --------------------------------------------------
-        # 3. Vectorized cross-source creation-time mismatches
+        # 6. Vectorized cross-source creation-time mismatches
         # --------------------------------------------------
         pairs = _build_creation_source_pairs(valid)
         if not pairs.empty:
@@ -333,7 +443,10 @@ def detect_temporal_conflicts(
             pairs_eval["residual"] = (
                 pairs_eval["diff_sec"] - pairs_eval["expected_offset_seconds"]
             ).abs()
-            anomalous = pairs_eval[pairs_eval["residual"] > cross_source_tolerance_seconds]
+            anomalous = pairs_eval[
+                (pairs_eval["residual"] > cross_source_tolerance_seconds)
+                & (~pairs_eval["_clean_entity"].isin(ntfs_flagged_entities))
+            ]
 
             if not anomalous.empty:
                 creations_valid = valid[valid_creation_mask & has_entity].copy()
@@ -375,7 +488,7 @@ def detect_temporal_conflicts(
                             out.at[idx, "rule_id"] = "RULE_CROSS_SOURCE_OFFSET"
 
     # --------------------------------------------------
-    # 4. Vectorized duplicate candidate detection
+    # 7. Vectorized duplicate & near-duplicate candidate detection
     # --------------------------------------------------
     base_duplicate_columns = [
         "source_type",
@@ -405,6 +518,34 @@ def detect_temporal_conflicts(
             )
             out.loc[dup_assign_idx, "confidence"] = "Low"
             out.loc[dup_assign_idx, "rule_id"] = "RULE_DUPLICATE_CANDIDATE"
+
+        # Near-duplicate detection on remaining unflagged records
+        if near_duplicate_tolerance_seconds > 0:
+            still_unflagged = comparable[
+                out.loc[comparable.index, "temporal_flag"] == "No conflict detected"
+            ].copy()
+            if len(still_unflagged) >= 2:
+                group_cols = ["source_type", "event_description"]
+                if "_dup_entity" in still_unflagged.columns:
+                    group_cols.append("_dup_entity")
+                sorted_near = still_unflagged.sort_values(group_cols + ["timestamp_utc"])
+                diff_prev = sorted_near.groupby(group_cols)["timestamp_utc"].diff().dt.total_seconds()
+                diff_next = (
+                    -sorted_near.groupby(group_cols)["timestamp_utc"].diff(-1).dt.total_seconds()
+                )
+                near_mask = (
+                    ((diff_prev > 0) & (diff_prev <= near_duplicate_tolerance_seconds))
+                    | ((diff_next > 0) & (diff_next <= near_duplicate_tolerance_seconds))
+                )
+                near_idx = sorted_near.index[near_mask]
+                if len(near_idx) > 0:
+                    out.loc[near_idx, "temporal_flag"] = "Near-duplicate candidate"
+                    out.loc[near_idx, "temporal_reason"] = (
+                        f"Near-duplicate event within {near_duplicate_tolerance_seconds:.1f}s of a "
+                        "matching source, description, and entity. Review both records."
+                    )
+                    out.loc[near_idx, "confidence"] = "Low"
+                    out.loc[near_idx, "rule_id"] = "RULE_NEAR_DUPLICATE_CANDIDATE"
 
     return out
 

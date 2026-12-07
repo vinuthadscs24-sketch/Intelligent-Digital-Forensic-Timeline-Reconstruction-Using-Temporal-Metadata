@@ -170,9 +170,27 @@ df.loc[
 
 
 df.loc[
+    df["temporal_flag"] == "Near-duplicate candidate",
+    "review_category",
+] = "Near-duplicate candidate"
+
+
+df.loc[
     df["temporal_flag"] == "Cross-source mismatch",
     "review_category",
 ] = "Cross-source mismatch"
+
+
+df.loc[
+    df["temporal_flag"] == "Clock-change anchor",
+    "review_category",
+] = "Clock-change anchor"
+
+
+df.loc[
+    df["temporal_flag"] == "Epoch/future anomaly",
+    "review_category",
+] = "Epoch/future anomaly"
 
 
 df.loc[
@@ -185,10 +203,13 @@ df["requires_review"] = (
     timestamp_issues
     | df["temporal_flag"].isin([
         "Timestamp manipulation indicator",
+        "Clock-change anchor",
+        "Epoch/future anomaly",
         "Potential ordering conflict",
         "Related ordering conflict",
         "Cross-source mismatch",
         "Duplicate candidate",
+        "Near-duplicate candidate",
     ])
 )
 
@@ -324,10 +345,13 @@ category_options = [
     for c in [
         "Timestamp issue",
         "Timestamp manipulation indicator",
+        "Clock-change anchor",
+        "Epoch/future anomaly",
         "Ordering conflict",
         "Related event — review",
         "Cross-source mismatch",
         "Duplicate candidate",
+        "Near-duplicate candidate",
         "Normal — parsed, not verified",
     ]
     if c in set(df["review_category"])
@@ -436,9 +460,24 @@ def highlight_review(row):
             "background-color: #E8DDFC; color: #492580;"
         )
 
+    elif category == "Near-duplicate candidate":
+        style = (
+            "background-color: #F3E8FF; color: #5B21B6;"
+        )
+
     elif category == "Cross-source mismatch":
         style = (
             "background-color: #D6EAF8; color: #1B4F72;"
+        )
+
+    elif category == "Clock-change anchor":
+        style = (
+            "background-color: #D1F2EB; color: #0E6251;"
+        )
+
+    elif category == "Epoch/future anomaly":
+        style = (
+            "background-color: #FDEBD0; color: #7E5109;"
         )
 
     elif category == "Timestamp manipulation indicator":

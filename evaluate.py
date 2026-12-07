@@ -27,10 +27,16 @@ def map_prediction_to_label(row: pd.Series) -> str:
         return "ordering_test"
     if flag == "Duplicate candidate":
         return "duplicate_candidate"
+    if flag == "Near-duplicate candidate":
+        return "near_duplicate_candidate"
     if flag == "Timestamp manipulation indicator":
         return "timestomp"
     if flag == "Cross-source mismatch":
         return "cross_source_mismatch"
+    if flag == "Clock-change anchor":
+        return "clock_change_anchor"
+    if flag == "Epoch/future anomaly":
+        return "epoch_future_anomaly"
 
     return "normal"
 
