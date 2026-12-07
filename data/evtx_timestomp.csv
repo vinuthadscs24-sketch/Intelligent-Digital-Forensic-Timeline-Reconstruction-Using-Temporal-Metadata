@@ -1,0 +1,3 @@
+event_id,source_type,event_description,timestamp_original,timezone,entity_key,notes
+EVTX-0001,EventLog,C:/Temp/bs.ps1 created,2019-04-30 10:12:45,+00:00,C:/Temp/bs.ps1,Sysmon Event ID 11 FileCreate
+EVTX-0002,EventLog,C:/Temp/bs.ps1 creation time changed,2019-04-30 10:13:02,+00:00,C:/Temp/bs.ps1,Sysmon Event ID 2 PreviousCreationUtcTime=2019-04-30 10:12:45 NewCreationUtcTime=2016-02-02 15:30:02

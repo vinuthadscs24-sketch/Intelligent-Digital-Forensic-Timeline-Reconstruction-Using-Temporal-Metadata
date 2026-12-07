@@ -1,0 +1,13 @@
+event_id,ground_truth_label,reason
+CS-001,normal,Consistent with 120s constant source offset
+CS-002,normal,Consistent with 120s constant source offset
+CS-003,normal,Consistent with 120s constant source offset
+CS-004,normal,Consistent with 120s constant source offset
+CS-005,normal,Consistent with 120s constant source offset
+CS-006,normal,Consistent with 120s constant source offset
+CS-007,normal,Consistent with 120s constant source offset
+CS-008,normal,Consistent with 120s constant source offset
+CS-009,normal,Consistent with 120s constant source offset
+CS-010,normal,Consistent with 120s constant source offset
+CS-011,cross_source_mismatch,Disk creation timestamp deviates by ~3 years from Disk-EventLog median offset
+CS-012,cross_source_mismatch,EventLog creation timestamp mismatches Disk creation for payload.exe

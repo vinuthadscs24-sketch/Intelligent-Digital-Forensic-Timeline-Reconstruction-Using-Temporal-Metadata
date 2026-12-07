@@ -1,0 +1,3 @@
+event_id,ground_truth_label,reason
+EVTX-0001,normal,Original Sysmon Event ID 11 file creation record
+EVTX-0002,timestomp,Sysmon Event ID 2 logged creation-time modification backdated from 2019-04-30 to 2016-02-02

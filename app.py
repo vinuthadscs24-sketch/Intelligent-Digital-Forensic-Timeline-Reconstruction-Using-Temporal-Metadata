@@ -4,7 +4,11 @@ import streamlit as st
 import plotly.express as px
 
 from timestamp_validation import validate_timestamps
-from temporal_analysis import detect_temporal_conflicts, filter_events
+from temporal_analysis import (
+    detect_temporal_conflicts,
+    estimate_cross_source_offsets,
+    filter_events,
+)
 
 
 # -----------------------------------------
@@ -155,11 +159,25 @@ df.loc[
 ] = "Duplicate candidate"
 
 
+df.loc[
+    df["temporal_flag"] == "Cross-source mismatch",
+    "review_category",
+] = "Cross-source mismatch"
+
+
+df.loc[
+    df["temporal_flag"] == "Timestamp manipulation indicator",
+    "review_category",
+] = "Timestamp manipulation indicator"
+
+
 df["requires_review"] = (
     timestamp_issues
     | df["temporal_flag"].isin([
+        "Timestamp manipulation indicator",
         "Potential ordering conflict",
         "Related ordering conflict",
+        "Cross-source mismatch",
         "Duplicate candidate",
     ])
 )
@@ -202,6 +220,20 @@ duplicate_count = int(
     ).sum()
 )
 
+timestomp_count = int(
+    (
+        df["temporal_flag"]
+        == "Timestamp manipulation indicator"
+    ).sum()
+)
+
+cross_source_count = int(
+    (
+        df["temporal_flag"]
+        == "Cross-source mismatch"
+    ).sum()
+)
+
 
 c1, c2, c3, c4 = st.columns(4)
 
@@ -216,6 +248,8 @@ c4.metric(
 st.caption(
     f"Parsed local timestamps: {local_count} · "
     f"Timestamp issues: {int(timestamp_issues.sum())} · "
+    f"Timestomp indicators: {timestomp_count} · "
+    f"Cross-source mismatches: {cross_source_count} · "
     f"Ordering pairs: {ordering_count} primary, "
     f"{related_count} related · "
     f"Duplicate candidates: {duplicate_count}"
@@ -279,8 +313,10 @@ category_options = [
     c
     for c in [
         "Timestamp issue",
+        "Timestamp manipulation indicator",
         "Ordering conflict",
         "Related event — review",
+        "Cross-source mismatch",
         "Duplicate candidate",
         "Normal — parsed, not verified",
     ]
@@ -390,6 +426,16 @@ def highlight_review(row):
             "background-color: #E8DDFC; color: #492580;"
         )
 
+    elif category == "Cross-source mismatch":
+        style = (
+            "background-color: #D6EAF8; color: #1B4F72;"
+        )
+
+    elif category == "Timestamp manipulation indicator":
+        style = (
+            "background-color: #FADBD8; color: #78281F;"
+        )
+
     else:
         style = ""
 
@@ -408,12 +454,20 @@ st.markdown(
     Timestamp issue
     </span>
     &nbsp;
+    <span style="background:#FADBD8;padding:4px 8px;border-radius:4px;">
+    Timestomp indicator
+    </span>
+    &nbsp;
     <span style="background:#FFD8B2;padding:4px 8px;border-radius:4px;">
     Ordering conflict
     </span>
     &nbsp;
     <span style="background:#FFF0C2;padding:4px 8px;border-radius:4px;">
     Related event
+    </span>
+    &nbsp;
+    <span style="background:#D6EAF8;padding:4px 8px;border-radius:4px;">
+    Cross-source mismatch
     </span>
     &nbsp;
     <span style="background:#E8DDFC;padding:4px 8px;border-radius:4px;">
@@ -677,8 +731,17 @@ else:
 
 
 # -----------------------------------------
-# 13. Interpretation and limitations
+# 13. Cross-source clock offsets & interpretation
 # -----------------------------------------
+
+offsets_df = estimate_cross_source_offsets(df)
+if not offsets_df.empty:
+    with st.expander("Estimated Cross-Source Clock Offsets"):
+        st.caption(
+            "Constant offsets across >=3 shared entities are treated as baseline "
+            "source clock drift rather than per-file anomalies."
+        )
+        st.dataframe(offsets_df, use_container_width=True, hide_index=True)
 
 with st.expander("How to interpret the findings"):
 
@@ -687,11 +750,17 @@ with st.expander("How to interpret the findings"):
         - **Timestamp issue:** Missing, invalid, unknown, or
           inconsistent timestamp information requires examination.
 
+        - **Timestamp manipulation indicator:** A log record explicitly reports
+          a creation-time modification (e.g., Sysmon Event ID 2).
+
         - **Ordering conflict:** An access event precedes the earliest
           recorded creation event for the same entity.
 
         - **Related event:** The corresponding creation event is also
           highlighted to help examine the full event pair.
+
+        - **Cross-source mismatch:** Creation timestamps across two sources for
+          the same entity deviate from the source pair's baseline clock offset.
 
         - **Duplicate candidate:** Matching fields suggest that records
           should be compared against their original sources.

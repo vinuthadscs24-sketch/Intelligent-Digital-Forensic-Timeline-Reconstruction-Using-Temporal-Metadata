@@ -1,0 +1,13 @@
+event_id,source_type,event_description,timestamp_original,timezone,entity_key,notes
+CS-001,Disk,file1.txt created,2026-10-25 09:00:00,+00:00,C:/Evidence/file1.txt,Baseline shared entity (2m constant offset)
+CS-002,EventLog,file1.txt created,2026-10-25 09:02:00,+00:00,C:/Evidence/file1.txt,Baseline shared entity (2m constant offset)
+CS-003,Disk,file2.txt created,2026-10-25 09:10:00,+00:00,C:/Evidence/file2.txt,Baseline shared entity (2m constant offset)
+CS-004,EventLog,file2.txt created,2026-10-25 09:12:00,+00:00,C:/Evidence/file2.txt,Baseline shared entity (2m constant offset)
+CS-005,Disk,file3.txt created,2026-10-25 09:20:00,+00:00,C:/Evidence/file3.txt,Baseline shared entity (2m constant offset)
+CS-006,EventLog,file3.txt created,2026-10-25 09:22:00,+00:00,C:/Evidence/file3.txt,Baseline shared entity (2m constant offset)
+CS-007,Disk,file4.txt created,2026-10-25 09:30:00,+00:00,C:/Evidence/file4.txt,Baseline shared entity (2m constant offset)
+CS-008,EventLog,file4.txt created,2026-10-25 09:32:00,+00:00,C:/Evidence/file4.txt,Baseline shared entity (2m constant offset)
+CS-009,Disk,file5.txt created,2026-10-25 09:40:00,+00:00,C:/Evidence/file5.txt,Baseline shared entity (2m constant offset)
+CS-010,EventLog,file5.txt created,2026-10-25 09:42:00,+00:00,C:/Evidence/file5.txt,Baseline shared entity (2m constant offset)
+CS-011,Disk,payload.exe created,2023-10-25 09:50:00,+00:00,C:/Evidence/payload.exe,Synthetic backdated Disk timestamp (3 years earlier)
+CS-012,EventLog,payload.exe created,2026-10-25 09:52:00,+00:00,C:/Evidence/payload.exe,EventLog recorded creation at 2026-10-25
