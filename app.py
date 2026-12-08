@@ -1,11 +1,13 @@
 
 import hashlib
 import io
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 import plotly.express as px
 
+from evaluate import evaluate_predictions
 from timestamp_validation import validate_timestamps
 from temporal_analysis import (
     detect_temporal_conflicts,
@@ -14,6 +16,7 @@ from temporal_analysis import (
     generate_investigation_report,
 )
 from llm_summary import generate_verified_brief
+from report_pdf import generate_pdf_report
 
 
 # -----------------------------------------
@@ -37,22 +40,57 @@ st.caption(
 # 2. Upload dataset
 # -----------------------------------------
 
+_DEMO_DATASETS = {
+    "None (upload CSV above)": (None, None),
+    "Sample Events (20 synthetic events)": (
+        Path("data/sample_events.csv"),
+        Path("data/ground_truth.csv"),
+    ),
+    "Sysmon Timestomp Demo (EVTX ID 2)": (
+        Path("data/evtx_timestomp.csv"),
+        Path("data/evtx_timestomp_truth.csv"),
+    ),
+    "Cross-Source Drift vs Outlier Demo": (
+        Path("data/cross_source_demo.csv"),
+        Path("data/cross_source_demo_truth.csv"),
+    ),
+}
+
 uploaded = st.file_uploader(
     "Upload forensic events (CSV)",
     type=["csv"],
 )
 
-if uploaded is None:
-    st.info(
-        "Please upload a CSV file to begin timeline reconstruction.\n\n"
-        "**Required columns:** `event_id`, `source_type`, `event_description`, "
-        "`timestamp_original`, `timezone`  \n"
-        "**Optional columns:** `entity_key`, `notes`"
-    )
-    st.stop()
+demo_choice = st.selectbox(
+    "Or load a built-in demo dataset",
+    options=list(_DEMO_DATASETS.keys()),
+    index=0,
+    disabled=(uploaded is not None),
+)
+
+matched_truth_path = None
+if uploaded is not None:
+    try:
+        raw_bytes = uploaded.getvalue()
+        source_name = uploaded.name
+    except Exception as e:
+        st.error(f"Could not read uploaded CSV: {e}")
+        st.stop()
+else:
+    demo_csv_path, demo_truth_path = _DEMO_DATASETS[demo_choice]
+    if demo_csv_path is None:
+        st.info(
+            "Please upload a CSV file (or pick a built-in demo dataset above) to begin timeline reconstruction.\n\n"
+            "**Required columns:** `event_id`, `source_type`, `event_description`, "
+            "`timestamp_original`, `timezone`  \n"
+            "**Optional columns:** `entity_key`, `notes`"
+        )
+        st.stop()
+    raw_bytes = demo_csv_path.read_bytes()
+    source_name = demo_csv_path.name
+    matched_truth_path = demo_truth_path
 
 try:
-    raw_bytes = uploaded.getvalue()
     file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     raw_df = pd.read_csv(io.BytesIO(raw_bytes))
 
@@ -82,7 +120,7 @@ if missing:
     )
     st.stop()
 
-st.caption(f"Evidence file: `{uploaded.name}` · SHA-256: `{file_sha256}`")
+st.caption(f"Evidence file: `{source_name}` · SHA-256: `{file_sha256}`")
 
 
 # -----------------------------------------
@@ -507,6 +545,14 @@ st.markdown(
     Timestomp indicator
     </span>
     &nbsp;
+    <span style="background:#D1F2EB;padding:4px 8px;border-radius:4px;">
+    Clock-change anchor
+    </span>
+    &nbsp;
+    <span style="background:#FDEBD0;padding:4px 8px;border-radius:4px;">
+    Epoch/future anomaly
+    </span>
+    &nbsp;
     <span style="background:#FFD8B2;padding:4px 8px;border-radius:4px;">
     Ordering conflict
     </span>
@@ -521,6 +567,10 @@ st.markdown(
     &nbsp;
     <span style="background:#E8DDFC;padding:4px 8px;border-radius:4px;">
     Duplicate candidate
+    </span>
+    &nbsp;
+    <span style="background:#F3E8FF;padding:4px 8px;border-radius:4px;">
+    Near-duplicate
     </span>
     """,
     unsafe_allow_html=True,
@@ -780,8 +830,97 @@ else:
 
 
 # -----------------------------------------
-# 13. Cross-source clock offsets & interpretation
+# 13. Event details inspector & cross-source offsets
 # -----------------------------------------
+
+st.subheader("Event Details Inspector")
+
+inspector_source = filtered_df if not filtered_df.empty else df
+if not inspector_source.empty:
+    flagged_ids_list = inspector_source.loc[
+        inspector_source["requires_review"], "event_id"
+    ].astype(str).tolist()
+    all_ids_list = inspector_source["event_id"].astype(str).tolist()
+    default_idx = (
+        all_ids_list.index(flagged_ids_list[0])
+        if flagged_ids_list and flagged_ids_list[0] in all_ids_list
+        else 0
+    )
+    selected_eid = st.selectbox(
+        "Select an event ID to inspect recorded facts vs. rule analysis",
+        options=all_ids_list,
+        index=default_idx,
+        key="inspector_event_select",
+    )
+    selected_row = inspector_source[
+        inspector_source["event_id"].astype(str) == selected_eid
+    ].iloc[0]
+
+    left_col, right_col = st.columns(2)
+    with left_col:
+        st.markdown("**Recorded Facts (Original Evidence)**")
+        st.json(
+            {
+                "event_id": str(selected_row.get("event_id", "")),
+                "source_type": str(selected_row.get("source_type", "")),
+                "event_description": str(selected_row.get("event_description", "")),
+                "timestamp_original": str(selected_row.get("timestamp_original", "")),
+                "timezone": str(selected_row.get("timezone", "")),
+                "entity_key": ""
+                if pd.isna(selected_row.get("entity_key", ""))
+                else str(selected_row.get("entity_key", "")),
+                "notes": ""
+                if pd.isna(selected_row.get("notes", ""))
+                else str(selected_row.get("notes", "")),
+            }
+        )
+    with right_col:
+        st.markdown("**System Analysis (Derived Interpretation)**")
+        st.json(
+            {
+                "timestamp_local": str(selected_row.get("timestamp_local", "")),
+                "timestamp_utc": str(selected_row.get("timestamp_utc", "")),
+                "timestamp_status": str(selected_row.get("timestamp_status", "")),
+                "timezone_check": str(selected_row.get("timezone_check", "")),
+                "review_category": str(selected_row.get("review_category", "")),
+                "temporal_flag": str(selected_row.get("temporal_flag", "")),
+                "confidence": str(selected_row.get("confidence", "None")),
+                "rule_id": str(selected_row.get("rule_id", "")),
+                "temporal_reason": str(selected_row.get("temporal_reason", "")),
+            }
+        )
+
+    sel_entity = (
+        ""
+        if pd.isna(selected_row.get("entity_key", ""))
+        else str(selected_row.get("entity_key", "")).strip()
+    )
+    if sel_entity and "entity_key" in df.columns:
+        related_rows = df[
+            (df["entity_key"].fillna("").astype(str).str.strip() == sel_entity)
+            & (df["event_id"].astype(str) != selected_eid)
+        ]
+        if not related_rows.empty:
+            st.caption(f"Other event(s) sharing entity `{sel_entity}`:")
+            st.dataframe(
+                related_rows[
+                    [
+                        c
+                        for c in [
+                            "event_id",
+                            "source_type",
+                            "event_description",
+                            "timestamp_original",
+                            "timezone",
+                            "review_category",
+                            "temporal_reason",
+                        ]
+                        if c in related_rows.columns
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
 
 offsets_df = estimate_cross_source_offsets(df)
 if not offsets_df.empty:
@@ -791,6 +930,21 @@ if not offsets_df.empty:
             "source clock drift rather than per-file anomalies."
         )
         st.dataframe(offsets_df, use_container_width=True, hide_index=True)
+
+if matched_truth_path is not None and matched_truth_path.exists():
+    with st.expander("Live Ground-Truth Evaluation (Demo Dataset)"):
+        truth_df = pd.read_csv(matched_truth_path)
+        eval_summary = evaluate_predictions(raw_df, truth_df)
+        ev1, ev2, ev3, ev4 = st.columns(4)
+        ev1.metric("Evaluated", eval_summary["total_evaluated"])
+        ev2.metric("Precision", f"{eval_summary['precision']:.2%}")
+        ev3.metric("Recall", f"{eval_summary['recall']:.2%}")
+        ev4.metric("F1 Score", f"{eval_summary['f1']:.2%}")
+        st.caption(
+            f"Confusion matrix: TP={eval_summary['tp']}, FP={eval_summary['fp']}, "
+            f"TN={eval_summary['tn']}, FN={eval_summary['fn']} · "
+            f"Exact-label accuracy: {eval_summary['exact_accuracy']:.2%}"
+        )
 
 # -----------------------------------------
 # 14. Constrained & verifiable LLM investigator brief
@@ -906,7 +1060,7 @@ export_flagged_df = export_all_df[export_all_df["requires_review"]].copy()
 report_md = generate_investigation_report(
     df,
     offsets_df=offsets_df,
-    source_name=uploaded.name,
+    source_name=source_name,
     sha256_hex=file_sha256,
 )
 if active_brief is not None:
@@ -918,7 +1072,20 @@ if active_brief is not None:
         f"{active_brief['summary_text']}\n"
     )
 
-e1, e2, e3 = st.columns(3)
+pdf_bytes = None
+pdf_error = ""
+try:
+    pdf_bytes = generate_pdf_report(
+        df,
+        offsets_df=offsets_df,
+        source_name=source_name,
+        sha256_hex=file_sha256,
+        brief_summary=active_brief["summary_text"] if active_brief is not None else "",
+    )
+except Exception as exc:
+    pdf_error = str(exc)
+
+e1, e2, e3, e4 = st.columns(4)
 e1.download_button(
     "Download all events (CSV)",
     data=export_all_df.to_csv(index=False).encode("utf-8"),
@@ -934,12 +1101,22 @@ e2.download_button(
     use_container_width=True,
 )
 e3.download_button(
-    "Download investigation report (MD)",
+    "Download report (Markdown)",
     data=report_md.encode("utf-8"),
     file_name="forensic_investigation_report.md",
     mime="text/markdown",
     use_container_width=True,
 )
+if pdf_bytes is not None:
+    e4.download_button(
+        "Download report (PDF)",
+        data=pdf_bytes,
+        file_name="forensic_investigation_report.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+    )
+else:
+    e4.warning(f"PDF export unavailable: {pdf_error}")
 
 with st.expander("How to interpret the findings"):
 
