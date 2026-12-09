@@ -1,7 +1,12 @@
 import unittest
 import pandas as pd
 
-from temporal_analysis import detect_temporal_conflicts
+from report_pdf import generate_pdf_report
+from temporal_analysis import (
+    detect_temporal_conflicts,
+    filter_events,
+    generate_investigation_report,
+)
 from timestamp_validation import validate_timestamps
 
 
@@ -123,6 +128,50 @@ class TestForensicRulesExtended(unittest.TestCase):
         self.assertEqual(analyzed.loc[0, "temporal_flag"], "Near-duplicate candidate")
         self.assertEqual(analyzed.loc[1, "temporal_flag"], "Near-duplicate candidate")
         self.assertEqual(analyzed.loc[2, "temporal_flag"], "No conflict detected")
+
+    def test_confidence_filter_and_timezone_override_notice_in_reports(self):
+        df = pd.DataFrame(
+            [
+                {
+                    "event_id": "E_CLK",
+                    "source_type": "EventLog",
+                    "event_description": "The system time was changed",
+                    "timestamp_original": "2026-10-25 11:00:00",
+                    "timezone": "+00:00",
+                    "entity_key": "HOST-1",
+                },
+                {
+                    "event_id": "E_DUP1",
+                    "source_type": "Browser",
+                    "event_description": "Visited a.test",
+                    "timestamp_original": "2026-10-25 11:05:00",
+                    "timezone": "+00:00",
+                    "entity_key": "a.test",
+                },
+                {
+                    "event_id": "E_DUP2",
+                    "source_type": "Browser",
+                    "event_description": "Visited a.test",
+                    "timestamp_original": "2026-10-25 11:05:00",
+                    "timezone": "+00:00",
+                    "entity_key": "a.test",
+                },
+            ]
+        )
+        analyzed = detect_temporal_conflicts(validate_timestamps(df))
+        analyzed["requires_review"] = analyzed["temporal_flag"] != "No conflict detected"
+        analyzed["review_category"] = analyzed["temporal_flag"]
+
+        med_only = filter_events(analyzed, confidences=["High", "Medium"])
+        self.assertEqual(med_only["event_id"].tolist(), ["E_CLK"])
+
+        note = "Note: Timezone is currently unknown in all 3 record(s), and has been overridden to '+00:00'."
+        md = generate_investigation_report(analyzed, timezone_override_note=note)
+        self.assertIn("Timezone Override Notice", md)
+        self.assertIn(note, md)
+
+        pdf_bytes = generate_pdf_report(analyzed, timezone_override_note=note)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
 
 
 if __name__ == "__main__":

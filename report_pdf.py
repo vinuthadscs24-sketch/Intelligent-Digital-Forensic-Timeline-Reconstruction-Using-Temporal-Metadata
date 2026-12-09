@@ -30,6 +30,7 @@ def generate_pdf_report(
     source_name: str = "uploaded.csv",
     sha256_hex: str = "",
     brief_summary: str = "",
+    timezone_override_note: str = "",
 ) -> bytes:
     """Render a clean PDF investigation summary report and return PDF bytes."""
     try:
@@ -69,6 +70,17 @@ def generate_pdf_report(
     ]
     for line in meta_lines:
         pdf.multi_cell(0, 6, _latin1_safe(line), new_x="LMARGIN", new_y="NEXT")
+
+    if timezone_override_note:
+        pdf.ln(1)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.multi_cell(
+            0,
+            5,
+            _latin1_safe(f"Timezone Override Notice: {timezone_override_note}"),
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
 
     pdf.ln(2)
     pdf.set_font("Helvetica", "I", 9)

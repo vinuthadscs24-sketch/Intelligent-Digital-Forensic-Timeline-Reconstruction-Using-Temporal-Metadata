@@ -555,6 +555,7 @@ def generate_investigation_report(
     offsets_df: pd.DataFrame | None = None,
     source_name: str = "uploaded.csv",
     sha256_hex: str = "",
+    timezone_override_note: str = "",
 ) -> str:
     """Generate a structured Markdown investigation summary report without claiming tampering proof."""
     total = len(df)
@@ -582,6 +583,13 @@ def generate_investigation_report(
             f"- **Timestamp validation issues:** {ts_issues}",
             f"- **Total events requiring review:** {len(flagged)}",
             "",
+        ]
+    )
+    if timezone_override_note:
+        lines.append(f"> **Timezone Override Notice:** {timezone_override_note}")
+        lines.append("")
+    lines.extend(
+        [
             "> **Note:** Flags indicate rule-based temporal anomalies or metadata issues for investigator review. They do not establish tampering or malicious intent on their own.",
             "",
         ]
@@ -624,11 +632,12 @@ def filter_events(
     source_types=None,
     review_categories=None,
     entity_keys=None,
+    confidences=None,
     start_date=None,
     end_date=None,
 ):
     """
-    Filter processed forensic event records by text queries, categories, and UTC date range.
+    Filter processed forensic event records by text queries, categories, confidence, and UTC date range.
 
     Date filtering applies only when start_date or end_date is provided and excludes
     records without a valid UTC timestamp.
@@ -661,6 +670,9 @@ def filter_events(
 
     if review_categories and "review_category" in df.columns:
         mask &= df["review_category"].fillna("").astype(str).isin(review_categories)
+
+    if confidences and "confidence" in df.columns:
+        mask &= df["confidence"].fillna("None").astype(str).isin(confidences)
 
     if entity_keys and "entity_key" in df.columns:
         cleaned_entities = _clean_entity_series(df["entity_key"])

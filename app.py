@@ -122,13 +122,82 @@ if missing:
 
 st.caption(f"Evidence file: `{source_name}` · SHA-256: `{file_sha256}`")
 
+# -----------------------------------------
+# 3B. Optional investigator timezone override for UNKNOWN rows
+# -----------------------------------------
+
+_UNKNOWN_TZ_INPUT_TOKENS = {"", "nan", "none", "unknown"}
+raw_tz_clean = raw_df["timezone"].fillna("").astype(str).str.strip()
+unknown_tz_mask = raw_tz_clean.str.lower().isin(_UNKNOWN_TZ_INPUT_TOKENS)
+unknown_tz_count = int(unknown_tz_mask.sum())
+
+override_tz = ""
+override_reason = ""
+timezone_override_note = ""
+
+if unknown_tz_count > 0:
+    tz_label = (
+        f"all {len(raw_df):,}"
+        if unknown_tz_count == len(raw_df)
+        else f"{unknown_tz_count:,} of {len(raw_df):,}"
+    )
+    with st.expander(
+        f"Timezone settings ({tz_label} row(s) have unknown/blank timezone)",
+        expanded=(unknown_tz_count == len(raw_df)),
+    ):
+        tz_c1, tz_c2, tz_c3 = st.columns([2, 2, 3])
+        tz_choice = tz_c1.selectbox(
+            "Handling for unknown/blank timezones",
+            options=[
+                "Strict (do not guess — keep UNKNOWN)",
+                "+00:00",
+                "+01:00",
+                "+05:30",
+                "-04:00",
+                "-05:00",
+                "-08:00",
+                "Custom offset / IANA zone",
+            ],
+            key="tz_override_choice",
+        )
+        if tz_choice == "Custom offset / IANA zone":
+            override_tz = tz_c2.text_input(
+                "Custom timezone",
+                placeholder="e.g. +02:00 or Europe/London",
+                key="tz_override_custom",
+            ).strip()
+        elif tz_choice != "Strict (do not guess — keep UNKNOWN)":
+            override_tz = tz_choice
+
+        override_reason = tz_c3.text_input(
+            "Reason for override (documented in audit trail & reports)",
+            value="Host timezone supplied by investigator for triage",
+            disabled=(override_tz == ""),
+            key="tz_override_reason",
+        ).strip() or "Host timezone supplied by investigator for triage"
+
+if override_tz and unknown_tz_count > 0:
+    if unknown_tz_count == len(raw_df):
+        timezone_override_note = (
+            f"Note: Timezone is currently unknown in all {len(raw_df):,} record(s), "
+            f"and has been overridden to '{override_tz}' for triage "
+            f"(Reason: {override_reason}). Normalized UTC timestamps depend on this assumed timezone."
+        )
+    else:
+        timezone_override_note = (
+            f"Note: Timezone was unknown/blank in {unknown_tz_count:,} of {len(raw_df):,} record(s), "
+            f"and has been overridden to '{override_tz}' for triage "
+            f"(Reason: {override_reason}). Normalized UTC timestamps for those rows depend on this assumed timezone."
+        )
+    st.warning(timezone_override_note)
+
 
 # -----------------------------------------
-# 4 & 5. Validate timestamps & detect conflicts (cached per uploaded file hash)
+# 4 & 5. Validate timestamps & detect conflicts (cached per file hash + tz override)
 # -----------------------------------------
 
-cached_hash = st.session_state.get("_cached_file_sha256")
-if cached_hash == file_sha256 and "_cached_processed_df" in st.session_state:
+cache_key = (file_sha256, override_tz or "STRICT", override_reason if override_tz else "")
+if st.session_state.get("_cached_pipeline_key") == cache_key and "_cached_processed_df" in st.session_state:
     df = st.session_state["_cached_processed_df"]
 else:
     work_df = raw_df.copy()
@@ -139,12 +208,10 @@ else:
         .str.strip()
     )
 
-    work_df["timezone"] = (
-        work_df["timezone"]
-        .fillna("")
-        .astype(str)
-        .str.strip()
-    )
+    work_df["timezone"] = raw_tz_clean
+    if override_tz and unknown_tz_count > 0:
+        work_df["timezone_original"] = raw_tz_clean
+        work_df.loc[unknown_tz_mask, "timezone"] = override_tz
 
     try:
         work_df = validate_timestamps(work_df)
@@ -152,13 +219,23 @@ else:
         st.error(f"Timestamp validation failed: {e}")
         st.stop()
 
+    if override_tz and unknown_tz_count > 0:
+        overridden_note = (
+            f"Investigator override applied to '{override_tz}' "
+            f"(was unknown/blank; reason: {override_reason})"
+        )
+        existing_chk = work_df.loc[unknown_tz_mask, "timezone_check"].fillna("").astype(str)
+        work_df.loc[unknown_tz_mask, "timezone_check"] = existing_chk.where(
+            existing_chk == "", existing_chk + "; "
+        ) + overridden_note
+
     try:
         work_df = detect_temporal_conflicts(work_df)
     except Exception as e:
         st.error(f"Temporal analysis failed: {e}")
         st.stop()
 
-    st.session_state["_cached_file_sha256"] = file_sha256
+    st.session_state["_cached_pipeline_key"] = cache_key
     st.session_state["_cached_processed_df"] = work_df
     df = work_df
 
@@ -303,6 +380,27 @@ cross_source_count = int(
     ).sum()
 )
 
+clock_anchor_count = int(
+    (
+        df["temporal_flag"]
+        == "Clock-change anchor"
+    ).sum()
+)
+
+epoch_future_count = int(
+    (
+        df["temporal_flag"]
+        == "Epoch/future anomaly"
+    ).sum()
+)
+
+near_duplicate_count = int(
+    (
+        df["temporal_flag"]
+        == "Near-duplicate candidate"
+    ).sum()
+)
+
 
 c1, c2, c3, c4 = st.columns(4)
 
@@ -318,10 +416,12 @@ st.caption(
     f"Parsed local timestamps: {local_count} · "
     f"Timestamp issues: {int(timestamp_issues.sum())} · "
     f"Timestomp indicators: {timestomp_count} · "
+    f"Clock-change anchors: {clock_anchor_count} · "
+    f"Epoch/future anomalies: {epoch_future_count} · "
     f"Cross-source mismatches: {cross_source_count} · "
     f"Ordering pairs: {ordering_count} primary, "
     f"{related_count} related · "
-    f"Duplicate candidates: {duplicate_count}"
+    f"Duplicates: {duplicate_count} exact, {near_duplicate_count} near"
 )
 
 
@@ -343,6 +443,8 @@ def _reset_filters():
     st.session_state["filter_sources"] = []
     st.session_state["filter_categories"] = []
     st.session_state["filter_entities"] = []
+    st.session_state["filter_confidences"] = []
+    st.session_state["filter_high_med_only"] = False
     st.session_state["filter_date_enabled"] = False
     if has_utc_dates:
         st.session_state["filter_date_range"] = (min_utc_date, max_utc_date)
@@ -406,7 +508,7 @@ entity_options = (
     else []
 )
 
-m1, m2, m3 = st.columns(3)
+m1, m2, m3, m4 = st.columns(4)
 
 selected_sources = m1.multiselect(
     "Source type",
@@ -425,6 +527,28 @@ selected_entities = m3.multiselect(
     options=entity_options,
     key="filter_entities",
     disabled=(len(entity_options) == 0),
+)
+
+confidence_options = [
+    c
+    for c in ["High", "Medium", "Low", "None"]
+    if "confidence" in df.columns and c in set(df["confidence"].fillna("None").astype(str))
+]
+selected_confidences = m4.multiselect(
+    "Confidence",
+    options=confidence_options,
+    key="filter_confidences",
+    disabled=(len(confidence_options) == 0),
+)
+
+high_med_only = st.checkbox(
+    "Priority triage: show only High & Medium confidence anomalies",
+    key="filter_high_med_only",
+)
+effective_confidences = (
+    [c for c in ["High", "Medium"] if c in (selected_confidences or ["High", "Medium"])]
+    if high_med_only
+    else selected_confidences
 )
 
 start_date_filter = None
@@ -462,6 +586,7 @@ filtered_df = filter_events(
     source_types=selected_sources,
     review_categories=selected_categories,
     entity_keys=selected_entities,
+    confidences=effective_confidences,
     start_date=start_date_filter,
     end_date=end_date_filter,
 )
@@ -799,9 +924,18 @@ if flagged.empty:
     )
 
 else:
+    _conf_order = {"High": 0, "Medium": 1, "Low": 2, "None": 3}
+    if "confidence" in flagged.columns:
+        flagged["_conf_rank"] = flagged["confidence"].map(_conf_order).fillna(3)
+        flagged = flagged.sort_values(["_conf_rank", "review_category"]).drop(columns=["_conf_rank"])
+
+    breakdown_parts = []
+    for cat, cnt in flagged["review_category"].value_counts().items():
+        breakdown_parts.append(f"{cat}: {cnt:,}")
+    st.caption("Review breakdown (sorted High → Medium → Low confidence): " + " · ".join(breakdown_parts))
 
     st.warning(
-        f"{len(flagged)} event(s) require examination. "
+        f"{len(flagged):,} event(s) require examination. "
         "These findings are not proof of malicious activity."
     )
 
@@ -837,10 +971,20 @@ st.subheader("Event Details Inspector")
 
 inspector_source = filtered_df if not filtered_df.empty else df
 if not inspector_source.empty:
-    flagged_ids_list = inspector_source.loc[
-        inspector_source["requires_review"], "event_id"
-    ].astype(str).tolist()
-    all_ids_list = inspector_source["event_id"].astype(str).tolist()
+    _insp_flagged = inspector_source[inspector_source["requires_review"]].copy()
+    if not _insp_flagged.empty and "confidence" in _insp_flagged.columns:
+        _insp_flagged["_rank"] = _insp_flagged["confidence"].map(
+            {"High": 0, "Medium": 1, "Low": 2, "None": 3}
+        ).fillna(3)
+        _insp_flagged = _insp_flagged.sort_values("_rank")
+    flagged_ids_list = list(
+        dict.fromkeys(_insp_flagged["event_id"].astype(str).tolist())
+    )
+    all_ids_list = list(
+        dict.fromkeys(inspector_source["event_id"].astype(str).tolist())
+    )[:2000]
+    if flagged_ids_list and flagged_ids_list[0] not in all_ids_list:
+        all_ids_list = [flagged_ids_list[0]] + all_ids_list
     default_idx = (
         all_ids_list.index(flagged_ids_list[0])
         if flagged_ids_list and flagged_ids_list[0] in all_ids_list
@@ -852,28 +996,37 @@ if not inspector_source.empty:
         index=default_idx,
         key="inspector_event_select",
     )
-    selected_row = inspector_source[
+    selected_matches = inspector_source[
         inspector_source["event_id"].astype(str) == selected_eid
-    ].iloc[0]
+    ]
+    if not _insp_flagged.empty and selected_eid in set(_insp_flagged["event_id"].astype(str)):
+        selected_row = _insp_flagged[
+            _insp_flagged["event_id"].astype(str) == selected_eid
+        ].iloc[0]
+    else:
+        selected_row = selected_matches.iloc[0]
 
     left_col, right_col = st.columns(2)
     with left_col:
         st.markdown("**Recorded Facts (Original Evidence)**")
-        st.json(
-            {
-                "event_id": str(selected_row.get("event_id", "")),
-                "source_type": str(selected_row.get("source_type", "")),
-                "event_description": str(selected_row.get("event_description", "")),
-                "timestamp_original": str(selected_row.get("timestamp_original", "")),
-                "timezone": str(selected_row.get("timezone", "")),
-                "entity_key": ""
-                if pd.isna(selected_row.get("entity_key", ""))
-                else str(selected_row.get("entity_key", "")),
-                "notes": ""
-                if pd.isna(selected_row.get("notes", ""))
-                else str(selected_row.get("notes", "")),
-            }
-        )
+        facts_payload = {
+            "event_id": str(selected_row.get("event_id", "")),
+            "source_type": str(selected_row.get("source_type", "")),
+            "event_description": str(selected_row.get("event_description", "")),
+            "timestamp_original": str(selected_row.get("timestamp_original", "")),
+            "timezone": str(
+                selected_row.get("timezone_original", selected_row.get("timezone", ""))
+            ),
+            "entity_key": ""
+            if pd.isna(selected_row.get("entity_key", ""))
+            else str(selected_row.get("entity_key", "")),
+            "notes": ""
+            if pd.isna(selected_row.get("notes", ""))
+            else str(selected_row.get("notes", "")),
+        }
+        if "timezone_original" in selected_row.index:
+            facts_payload["timezone_override_applied"] = str(selected_row.get("timezone", ""))
+        st.json(facts_payload)
     with right_col:
         st.markdown("**System Analysis (Derived Interpretation)**")
         st.json(
@@ -1062,6 +1215,7 @@ report_md = generate_investigation_report(
     offsets_df=offsets_df,
     source_name=source_name,
     sha256_hex=file_sha256,
+    timezone_override_note=timezone_override_note,
 )
 if active_brief is not None:
     ver = active_brief["verification"]
@@ -1081,6 +1235,7 @@ try:
         source_name=source_name,
         sha256_hex=file_sha256,
         brief_summary=active_brief["summary_text"] if active_brief is not None else "",
+        timezone_override_note=timezone_override_note,
     )
 except Exception as exc:
     pdf_error = str(exc)
