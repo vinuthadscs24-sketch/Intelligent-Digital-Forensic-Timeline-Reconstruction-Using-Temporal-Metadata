@@ -2,24 +2,35 @@ import re
 import pandas as pd
 
 
-_CREATION_PATTERN = r"\bcreat(?:e|ed|ion)\b"
-_ACCESS_PATTERN = r"\baccess(?:ed)?\b"
-_MODIFY_PATTERN = r"\bmodif(?:y|ied|ication)\b"
-_TIMESTOMP_PATTERN = (
+_CREATION_RE = re.compile(r"\bcreat(?:e|ed|ion)\b", re.IGNORECASE)
+_ACCESS_RE = re.compile(r"\baccess(?:ed)?\b", re.IGNORECASE)
+_MODIFY_RE = re.compile(r"\bmodif(?:y|ied|ication)\b", re.IGNORECASE)
+_TIMESTOMP_RE = re.compile(
     r"creation time (?:was )?changed|\btimestomp\b|"
-    r"previouscreationutctime|newcreationutctime"
+    r"previouscreationutctime|newcreationutctime",
+    re.IGNORECASE,
 )
-_CLOCK_CHANGE_PATTERN = (
+_CLOCK_CHANGE_RE = re.compile(
     r"system time was changed|clock(?: time)? (?:was )?changed|"
-    r"event id 4616|\b4616\b|ntp time jump|system clock adjusted"
+    r"event id 4616|\b4616\b|ntp time jump|system clock adjusted",
+    re.IGNORECASE,
 )
-_NTFS_SI_PATTERN = r"\$STANDARD_INFORMATION|\$SI\b|\bSI_CREATION\b"
-_NTFS_FN_PATTERN = r"\$FILE_NAME|\$FN\b|\bFN_CREATION\b"
+_NTFS_SI_RE = re.compile(r"\$STANDARD_INFORMATION|\$SI\b|\bSI_CREATION\b", re.IGNORECASE)
+_NTFS_FN_RE = re.compile(r"\$FILE_NAME|\$FN\b|\bFN_CREATION\b", re.IGNORECASE)
+
 _EMPTY_ENTITY_TOKENS = {"", "nan", "none", "nat"}
 _EPOCH_CUTOFF_UTC = pd.Timestamp("1970-01-02 00:00:00", tz="UTC")
 _TIMESTAMP_SNIPPET_RE = re.compile(
     r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?"
 )
+
+
+def _match_regex_series(series: pd.Series, pattern: re.Pattern) -> pd.Series:
+    """Evaluate a compiled regex over unique string values and map back to the full series."""
+    cleaned = series.fillna("").astype(str)
+    uniques = cleaned.unique()
+    matched_map = {val: bool(pattern.search(val)) for val in uniques}
+    return cleaned.map(matched_map).astype(bool)
 
 
 def _clean_entity_series(series: pd.Series) -> pd.Series:
@@ -63,10 +74,10 @@ def _extract_timestomp_delta_note(text: str) -> str:
 
 def _creation_mask(df: pd.DataFrame) -> pd.Series:
     """Return boolean mask of creation events, excluding audit/clock-change logs."""
-    descriptions = df["event_description"].fillna("").astype(str)
-    is_creation = descriptions.str.contains(_CREATION_PATTERN, case=False, regex=True)
-    is_timestomp_log = descriptions.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
-    is_clock_log = descriptions.str.contains(_CLOCK_CHANGE_PATTERN, case=False, regex=True)
+    descriptions = df["event_description"]
+    is_creation = _match_regex_series(descriptions, _CREATION_RE)
+    is_timestomp_log = _match_regex_series(descriptions, _TIMESTOMP_RE)
+    is_clock_log = _match_regex_series(descriptions, _CLOCK_CHANGE_RE)
     return is_creation & ~is_timestomp_log & ~is_clock_log
 
 
@@ -225,16 +236,22 @@ def detect_temporal_conflicts(
         if "source_type" in out.columns
         else pd.Series("", index=out.index)
     )
-    combined_text = desc_series + " " + notes_series
-    combined_with_source = combined_text + " " + source_series
+
+    desc_timestomp = _match_regex_series(desc_series, _TIMESTOMP_RE)
+    notes_timestomp = _match_regex_series(notes_series, _TIMESTOMP_RE)
+    timestomp_mask = desc_timestomp | notes_timestomp
+
+    desc_clock = _match_regex_series(desc_series, _CLOCK_CHANGE_RE)
+    notes_clock = _match_regex_series(notes_series, _CLOCK_CHANGE_RE)
+    clock_change_mask = (desc_clock | notes_clock) & ~timestomp_mask
 
     # --------------------------------------------------
     # 1. Logged timestamp manipulation indicators (e.g., Sysmon Event ID 2)
     # --------------------------------------------------
-    timestomp_mask = combined_text.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
     if timestomp_mask.any():
         for idx in out.index[timestomp_mask]:
-            delta_note = _extract_timestomp_delta_note(combined_text.at[idx])
+            combined_one = f"{desc_series.at[idx]} {notes_series.at[idx]}"
+            delta_note = _extract_timestomp_delta_note(combined_one)
             out.at[idx, "temporal_flag"] = "Timestamp manipulation indicator"
             out.at[idx, "temporal_reason"] = (
                 "Logged creation-time modification indicator detected."
@@ -246,9 +263,6 @@ def detect_temporal_conflicts(
     # --------------------------------------------------
     # 2. System clock-change anchors (e.g., Event ID 4616)
     # --------------------------------------------------
-    clock_change_mask = combined_text.str.contains(
-        _CLOCK_CHANGE_PATTERN, case=False, regex=True
-    ) & (out["temporal_flag"] == "No conflict detected")
     if clock_change_mask.any():
         clock_idx = out.index[clock_change_mask]
         out.loc[clock_idx, "temporal_flag"] = "Clock-change anchor"
@@ -312,12 +326,28 @@ def detect_temporal_conflicts(
     ntfs_flagged_entities = set()
     if "entity_key" in valid.columns:
         valid["_clean_entity"] = _clean_entity_series(valid["entity_key"])
-        valid_creation_mask = _creation_mask(valid)
+        valid_desc = desc_series.loc[valid.index]
+        valid_notes = notes_series.loc[valid.index]
+        valid_src = source_series.loc[valid.index]
+
+        is_creation_raw = _match_regex_series(valid_desc, _CREATION_RE)
+        valid_creation_mask = (
+            is_creation_raw
+            & ~desc_timestomp.loc[valid.index]
+            & ~desc_clock.loc[valid.index]
+        )
         has_entity = valid["_clean_entity"].notna()
 
-        valid_text_src = combined_with_source.loc[valid.index]
-        is_si = valid_text_src.str.contains(_NTFS_SI_PATTERN, case=False, regex=True)
-        is_fn = valid_text_src.str.contains(_NTFS_FN_PATTERN, case=False, regex=True)
+        is_si = (
+            _match_regex_series(valid_desc, _NTFS_SI_RE)
+            | _match_regex_series(valid_notes, _NTFS_SI_RE)
+            | _match_regex_series(valid_src, _NTFS_SI_RE)
+        )
+        is_fn = (
+            _match_regex_series(valid_desc, _NTFS_FN_RE)
+            | _match_regex_series(valid_notes, _NTFS_FN_RE)
+            | _match_regex_series(valid_src, _NTFS_FN_RE)
+        )
 
         si_creations = valid[valid_creation_mask & has_entity & is_si & ~is_fn]
         fn_creations = valid[valid_creation_mask & has_entity & is_fn & ~is_si]
@@ -342,22 +372,19 @@ def detect_temporal_conflicts(
         # --------------------------------------------------
         # 5. Vectorized ordering conflicts (access or modification before earliest creation)
         # --------------------------------------------------
-        valid_desc = valid["event_description"].fillna("").astype(str)
-        is_clock_valid = valid_desc.str.contains(_CLOCK_CHANGE_PATTERN, case=False, regex=True)
-        is_ts_valid = valid_desc.str.contains(_TIMESTOMP_PATTERN, case=False, regex=True)
-        valid_access_mask = (
-            valid_desc.str.contains(_ACCESS_PATTERN, case=False, regex=True)
-            & ~is_clock_valid
-            & ~is_ts_valid
-        )
-        valid_modify_mask = (
-            valid_desc.str.contains(_MODIFY_PATTERN, case=False, regex=True)
-            & ~is_clock_valid
-            & ~is_ts_valid
-        )
-
         creations = valid[valid_creation_mask & has_entity]
         if not creations.empty:
+            valid_access_mask = (
+                _match_regex_series(valid_desc, _ACCESS_RE)
+                & ~desc_clock.loc[valid.index]
+                & ~desc_timestomp.loc[valid.index]
+            )
+            valid_modify_mask = (
+                _match_regex_series(valid_desc, _MODIFY_RE)
+                & ~desc_clock.loc[valid.index]
+                & ~desc_timestomp.loc[valid.index]
+            )
+
             earliest_creation_map = creations.groupby("_clean_entity")["timestamp_utc"].min()
             earliest_creation_per_row = valid["_clean_entity"].map(earliest_creation_map)
             unflagged_in_valid = out.loc[valid.index, "temporal_flag"] == "No conflict detected"
@@ -519,33 +546,40 @@ def detect_temporal_conflicts(
             out.loc[dup_assign_idx, "confidence"] = "Low"
             out.loc[dup_assign_idx, "rule_id"] = "RULE_DUPLICATE_CANDIDATE"
 
-        # Near-duplicate detection on remaining unflagged records
+        # Fast integer-keyed near-duplicate detection on remaining unflagged records
         if near_duplicate_tolerance_seconds > 0:
             still_unflagged = comparable[
                 out.loc[comparable.index, "temporal_flag"] == "No conflict detected"
-            ].copy()
+            ]
             if len(still_unflagged) >= 2:
                 group_cols = ["source_type", "event_description"]
                 if "_dup_entity" in still_unflagged.columns:
                     group_cols.append("_dup_entity")
-                sorted_near = still_unflagged.sort_values(group_cols + ["timestamp_utc"])
-                diff_prev = sorted_near.groupby(group_cols)["timestamp_utc"].diff().dt.total_seconds()
-                diff_next = (
-                    -sorted_near.groupby(group_cols)["timestamp_utc"].diff(-1).dt.total_seconds()
-                )
-                near_mask = (
-                    ((diff_prev > 0) & (diff_prev <= near_duplicate_tolerance_seconds))
-                    | ((diff_next > 0) & (diff_next <= near_duplicate_tolerance_seconds))
-                )
-                near_idx = sorted_near.index[near_mask]
-                if len(near_idx) > 0:
-                    out.loc[near_idx, "temporal_flag"] = "Near-duplicate candidate"
-                    out.loc[near_idx, "temporal_reason"] = (
-                        f"Near-duplicate event within {near_duplicate_tolerance_seconds:.1f}s of a "
-                        "matching source, description, and entity. Review both records."
+                repeated_mask = still_unflagged.duplicated(subset=group_cols, keep=False)
+                candidates = still_unflagged[repeated_mask]
+                if len(candidates) >= 2:
+                    work_near = pd.DataFrame(
+                        {
+                            "_grp": candidates.groupby(group_cols, sort=False).ngroup(),
+                            "_ts": candidates["timestamp_utc"],
+                        },
+                        index=candidates.index,
+                    ).sort_values(["_grp", "_ts"])
+                    diff_prev = work_near.groupby("_grp")["_ts"].diff().dt.total_seconds()
+                    diff_next = -work_near.groupby("_grp")["_ts"].diff(-1).dt.total_seconds()
+                    near_mask = (
+                        ((diff_prev > 0) & (diff_prev <= near_duplicate_tolerance_seconds))
+                        | ((diff_next > 0) & (diff_next <= near_duplicate_tolerance_seconds))
                     )
-                    out.loc[near_idx, "confidence"] = "Low"
-                    out.loc[near_idx, "rule_id"] = "RULE_NEAR_DUPLICATE_CANDIDATE"
+                    near_idx = work_near.index[near_mask]
+                    if len(near_idx) > 0:
+                        out.loc[near_idx, "temporal_flag"] = "Near-duplicate candidate"
+                        out.loc[near_idx, "temporal_reason"] = (
+                            f"Near-duplicate event within {near_duplicate_tolerance_seconds:.1f}s of a "
+                            "matching source, description, and entity. Review both records."
+                        )
+                        out.loc[near_idx, "confidence"] = "Low"
+                        out.loc[near_idx, "rule_id"] = "RULE_NEAR_DUPLICATE_CANDIDATE"
 
     return out
 
