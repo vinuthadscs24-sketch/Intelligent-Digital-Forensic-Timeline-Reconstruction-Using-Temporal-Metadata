@@ -41,7 +41,39 @@ def map_prediction_to_label(row: pd.Series) -> str:
     return "normal"
 
 
-def evaluate_predictions(events_df: pd.DataFrame, truth_df: pd.DataFrame) -> dict:
+def _compute_per_class_metrics(
+    expected_labels: pd.Series,
+    predicted_labels: pd.Series,
+) -> dict[str, dict[str, float | int]]:
+    """Compute per-class support, TP/FP/FN, precision, recall, and F1."""
+    labels = sorted(set(expected_labels.astype(str)) | set(predicted_labels.astype(str)))
+    metrics: dict[str, dict[str, float | int]] = {}
+    for lbl in labels:
+        exp_mask = expected_labels == lbl
+        pred_mask = predicted_labels == lbl
+        tp_c = int((exp_mask & pred_mask).sum())
+        fp_c = int((~exp_mask & pred_mask).sum())
+        fn_c = int((exp_mask & ~pred_mask).sum())
+        prec_c = tp_c / (tp_c + fp_c) if (tp_c + fp_c) > 0 else 0.0
+        rec_c = tp_c / (tp_c + fn_c) if (tp_c + fn_c) > 0 else 0.0
+        f1_c = (2 * prec_c * rec_c / (prec_c + rec_c)) if (prec_c + rec_c) > 0 else 0.0
+        metrics[lbl] = {
+            "support": int(exp_mask.sum()),
+            "tp": tp_c,
+            "fp": fp_c,
+            "fn": fn_c,
+            "precision": prec_c,
+            "recall": rec_c,
+            "f1": f1_c,
+        }
+    return metrics
+
+
+def evaluate_predictions(
+    events_df: pd.DataFrame,
+    truth_df: pd.DataFrame,
+    enable_nlp: bool = True,
+) -> dict:
     """
     Run the production detection pipeline on events_df and compare against truth_df.
 
@@ -49,7 +81,7 @@ def evaluate_predictions(events_df: pd.DataFrame, truth_df: pd.DataFrame) -> dic
     """
     t0 = time.perf_counter()
     validated = validate_timestamps(events_df)
-    analyzed = detect_temporal_conflicts(validated)
+    analyzed = detect_temporal_conflicts(validated, enable_nlp=enable_nlp)
     elapsed_sec = time.perf_counter() - t0
     analyzed["predicted_label"] = analyzed.apply(map_prediction_to_label, axis=1)
 
@@ -71,6 +103,7 @@ def evaluate_predictions(events_df: pd.DataFrame, truth_df: pd.DataFrame) -> dic
     expected_rule_label = merged["ground_truth_label"].replace({"unusual_time_test": "normal"})
     merged["expected_rule_label"] = expected_rule_label
     merged["exact_match"] = merged["predicted_label"] == expected_rule_label
+    per_class = _compute_per_class_metrics(expected_rule_label, merged["predicted_label"])
 
     mismatches = merged[~merged["exact_match"]][
         [
@@ -93,6 +126,7 @@ def evaluate_predictions(events_df: pd.DataFrame, truth_df: pd.DataFrame) -> dic
         "recall": recall,
         "f1": f1,
         "exact_accuracy": float(merged["exact_match"].mean()) if len(merged) else 0.0,
+        "per_class_metrics": per_class,
         "elapsed_seconds": elapsed_sec,
         "mismatches": mismatches,
         "results": merged,
@@ -308,6 +342,181 @@ def run_error_injection_benchmark(num_baseline_entities: int = 25) -> dict:
     return evaluate_predictions(events_df, truth_df)
 
 
+def build_nlp_paraphrase_dataset() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Build a benchmark dataset with non-regex forensic log phrasings and volatile IDs
+    to measure the incremental value of the NLP lifecycle & near-duplicate layer.
+    """
+    records = [
+        (
+            {
+                "event_id": "NLP-NORM-1",
+                "source_type": "System",
+                "event_description": "user login succeeded",
+                "timestamp_original": "2026-11-05 08:00:00",
+                "timezone": "+00:00",
+                "entity_key": "HOST-01",
+            },
+            "normal",
+            "Baseline authentication event",
+        ),
+        (
+            {
+                "event_id": "NLP-NORM-2",
+                "source_type": "File",
+                "event_description": "installer dropped binary to temp folder",
+                "timestamp_original": "2026-11-05 08:10:00",
+                "timezone": "+00:00",
+                "entity_key": "C:/Temp/helper.exe",
+            },
+            "normal",
+            "Valid NLP creation followed by later execution",
+        ),
+        (
+            {
+                "event_id": "NLP-NORM-3",
+                "source_type": "File",
+                "event_description": "process executed binary image",
+                "timestamp_original": "2026-11-05 08:15:00",
+                "timezone": "+00:00",
+                "entity_key": "C:/Temp/helper.exe",
+            },
+            "normal",
+            "Execution after creation",
+        ),
+        (
+            {
+                "event_id": "NLP-ORD-ACC",
+                "source_type": "File",
+                "event_description": "Report.docx opened for reading",
+                "timestamp_original": "2026-11-05 09:50:00",
+                "timezone": "+00:00",
+                "entity_key": "C:/Case/Report.docx",
+            },
+            "ordering_test",
+            "Access phrased without 'accessed' before creation",
+        ),
+        (
+            {
+                "event_id": "NLP-ORD-CR1",
+                "source_type": "File",
+                "event_description": "Report.docx generated and stored on volume",
+                "timestamp_original": "2026-11-05 10:00:00",
+                "timezone": "+00:00",
+                "entity_key": "C:/Case/Report.docx",
+            },
+            "ordering_test",
+            "Related creation after paraphrased access",
+        ),
+        (
+            {
+                "event_id": "NLP-ORD-CR2",
+                "source_type": "File",
+                "event_description": "payload written to disk by process",
+                "timestamp_original": "2026-11-05 11:00:00",
+                "timezone": "+00:00",
+                "entity_key": "C:/Case/Config.ini",
+            },
+            "ordering_test",
+            "Related creation after paraphrased overwrite",
+        ),
+        (
+            {
+                "event_id": "NLP-ORD-MOD",
+                "source_type": "File",
+                "event_description": "Config.ini overwritten and saved",
+                "timestamp_original": "2026-11-05 10:55:00",
+                "timezone": "+00:00",
+                "entity_key": "C:/Case/Config.ini",
+            },
+            "ordering_test",
+            "Modification phrased without 'modified' before creation",
+        ),
+        (
+            {
+                "event_id": "NLP-ND-1",
+                "source_type": "Browser",
+                "event_description": "Chrome visited portal.test pid=412 tab=1",
+                "timestamp_original": "2026-11-05 12:00:00",
+                "timezone": "+00:00",
+                "entity_key": "portal.test",
+            },
+            "near_duplicate_candidate",
+            "Semantic near-duplicate pair with volatile IDs",
+        ),
+        (
+            {
+                "event_id": "NLP-ND-2",
+                "source_type": "Browser",
+                "event_description": "Chrome visited portal.test pid=988 tab=2",
+                "timestamp_original": "2026-11-05 12:00:02",
+                "timezone": "+00:00",
+                "entity_key": "portal.test",
+            },
+            "near_duplicate_candidate",
+            "Semantic near-duplicate pair with volatile IDs",
+        ),
+    ]
+    events = [ev for ev, _, _ in records]
+    truth = [
+        {"event_id": ev["event_id"], "ground_truth_label": lbl, "reason": rsn}
+        for ev, lbl, rsn in records
+    ]
+    return pd.DataFrame(events), pd.DataFrame(truth)
+
+
+def evaluate_nlp_ablation(events_df: pd.DataFrame, truth_df: pd.DataFrame) -> dict:
+    """Compare detection metrics with `enable_nlp=True` vs `enable_nlp=False`."""
+    with_nlp = evaluate_predictions(events_df, truth_df, enable_nlp=True)
+    without_nlp = evaluate_predictions(events_df, truth_df, enable_nlp=False)
+    return {
+        "with_nlp": with_nlp,
+        "without_nlp": without_nlp,
+        "precision_delta": with_nlp["precision"] - without_nlp["precision"],
+        "recall_delta": with_nlp["recall"] - without_nlp["recall"],
+        "f1_delta": with_nlp["f1"] - without_nlp["f1"],
+        "exact_accuracy_delta": with_nlp["exact_accuracy"] - without_nlp["exact_accuracy"],
+    }
+
+
+def run_nlp_ablation_benchmark() -> dict:
+    """Run NLP ablation on the non-regex paraphrase dataset."""
+    events_df, truth_df = build_nlp_paraphrase_dataset()
+    return evaluate_nlp_ablation(events_df, truth_df)
+
+
+def _print_summary(summary: dict, label: str = "") -> None:
+    if label:
+        print(f"=== {label} ===")
+    print(
+        f"Evaluated events: {summary['total_evaluated']} "
+        f"in {summary['elapsed_seconds']:.3f}s"
+    )
+    print(
+        f"Binary review confusion matrix -> "
+        f"TP={summary['tp']}, FP={summary['fp']}, TN={summary['tn']}, FN={summary['fn']}"
+    )
+    print(
+        f"Precision={summary['precision']:.4f}  "
+        f"Recall={summary['recall']:.4f}  "
+        f"F1={summary['f1']:.4f}  "
+        f"Exact-label accuracy={summary['exact_accuracy']:.4f}"
+    )
+    per_class = summary.get("per_class_metrics", {})
+    if per_class:
+        print("\nPer-class metrics:")
+        for cls_name, m in per_class.items():
+            print(
+                f"  {cls_name:26s} support={m['support']:3d} "
+                f"P={m['precision']:.3f} R={m['recall']:.3f} F1={m['f1']:.3f}"
+            )
+    if not summary["mismatches"].empty:
+        print("\nMismatches:")
+        print(summary["mismatches"].to_string(index=False))
+    else:
+        print("\nNo mismatches found.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate forensic timeline detection against ground truth.")
     parser.add_argument(
@@ -327,36 +536,39 @@ def main():
         action="store_true",
         help="Run controlled error-injection evaluation instead of reading CSV paths.",
     )
+    parser.add_argument(
+        "--nlp-ablation",
+        action="store_true",
+        help="Compare detection quality with NLP enabled vs. disabled.",
+    )
     args = parser.parse_args()
+
+    if args.nlp_ablation:
+        if args.inject_errors:
+            events_df, truth_df = build_error_injection_dataset()
+            ablation = evaluate_nlp_ablation(events_df, truth_df)
+        elif args.events != Path("data/sample_events.csv") or args.truth != Path("data/ground_truth.csv"):
+            ablation = evaluate_nlp_ablation(pd.read_csv(args.events), pd.read_csv(args.truth))
+        else:
+            ablation = run_nlp_ablation_benchmark()
+        _print_summary(ablation["without_nlp"], "NLP Disabled (Regex Only)")
+        print()
+        _print_summary(ablation["with_nlp"], "NLP Enabled (TF-IDF + NB + Cosine)")
+        print(
+            f"\nNLP Delta -> Recall: {ablation['recall_delta']:+.4f}, "
+            f"F1: {ablation['f1_delta']:+.4f}, "
+            f"Exact-label accuracy: {ablation['exact_accuracy_delta']:+.4f}"
+        )
+        return
 
     if args.inject_errors:
         summary = run_error_injection_benchmark()
-        print("Mode: Controlled Error-Injection Benchmark")
+        _print_summary(summary, "Controlled Error-Injection Benchmark")
     else:
         events_df = pd.read_csv(args.events)
         truth_df = pd.read_csv(args.truth)
         summary = evaluate_predictions(events_df, truth_df)
-
-    print(
-        f"Evaluated events: {summary['total_evaluated']} "
-        f"in {summary['elapsed_seconds']:.3f}s"
-    )
-    print(
-        f"Binary review confusion matrix -> "
-        f"TP={summary['tp']}, FP={summary['fp']}, TN={summary['tn']}, FN={summary['fn']}"
-    )
-    print(
-        f"Precision={summary['precision']:.4f}  "
-        f"Recall={summary['recall']:.4f}  "
-        f"F1={summary['f1']:.4f}  "
-        f"Exact-label accuracy={summary['exact_accuracy']:.4f}"
-    )
-
-    if not summary["mismatches"].empty:
-        print("\nMismatches:")
-        print(summary["mismatches"].to_string(index=False))
-    else:
-        print("\nNo mismatches found.")
+        _print_summary(summary)
 
 
 if __name__ == "__main__":

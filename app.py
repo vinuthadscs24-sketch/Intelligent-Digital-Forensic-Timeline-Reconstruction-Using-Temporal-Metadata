@@ -11,8 +11,11 @@ from evaluate import evaluate_predictions
 from ingestion import load_uploaded_evidence, merge_multi_timeline_csvs
 from timestamp_validation import validate_timestamps
 from temporal_analysis import (
+    _extract_clock_anchor_times,
+    _normalize_entity_series,
     detect_temporal_conflicts,
     estimate_cross_source_offsets,
+    estimate_event_drift_adjustment,
     filter_events,
     generate_investigation_report,
 )
@@ -1078,10 +1081,13 @@ else:
         MAX_FLAGGED_DISPLAY
     )
 
-    st.dataframe(
+    queue_selection = st.dataframe(
         flagged_preview,
         use_container_width=True,
         hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="flagged_queue_table",
     )
 
     if len(flagged) > MAX_FLAGGED_DISPLAY:
@@ -1096,7 +1102,18 @@ else:
 # 13. Event details inspector & cross-source offsets
 # -----------------------------------------
 
+offsets_df = estimate_cross_source_offsets(df, tolerance_seconds=cross_source_tol_sec)
+anchor_times = _extract_clock_anchor_times(df)
+
 st.subheader("Event Details Inspector")
+
+selected_from_queue = None
+if not flagged.empty:
+    sel_rows = queue_selection.selection.rows if hasattr(queue_selection, "selection") else []
+    if sel_rows:
+        row_pos = sel_rows[0]
+        if 0 <= row_pos < len(flagged_preview):
+            selected_from_queue = str(flagged_preview.iloc[row_pos]["event_id"])
 
 inspector_source = filtered_df if not filtered_df.empty else df
 if not inspector_source.empty:
@@ -1106,21 +1123,33 @@ if not inspector_source.empty:
             {"High": 0, "Medium": 1, "Low": 2, "None": 3}
         ).fillna(3)
         _insp_flagged = _insp_flagged.sort_values("_rank")
+
+    ctrl_left, ctrl_right = st.columns([1, 3])
+    flagged_only_insp = ctrl_left.checkbox(
+        "Flagged events only",
+        value=False,
+        key="inspector_flagged_only",
+    )
+    selectable_insp = _insp_flagged if (flagged_only_insp and not _insp_flagged.empty) else inspector_source
+
     flagged_ids_list = list(
         dict.fromkeys(_insp_flagged["event_id"].astype(str).tolist())
     )
     all_ids_list = list(
-        dict.fromkeys(inspector_source["event_id"].astype(str).tolist())
+        dict.fromkeys(selectable_insp["event_id"].astype(str).tolist())
     )[:2000]
-    if flagged_ids_list and flagged_ids_list[0] not in all_ids_list:
+    if flagged_ids_list and flagged_ids_list[0] not in all_ids_list and not flagged_only_insp:
         all_ids_list = [flagged_ids_list[0]] + all_ids_list
+    if selected_from_queue and selected_from_queue in all_ids_list:
+        st.session_state["inspector_event_select"] = selected_from_queue
+
     default_idx = (
         all_ids_list.index(flagged_ids_list[0])
         if flagged_ids_list and flagged_ids_list[0] in all_ids_list
         else 0
     )
-    selected_eid = st.selectbox(
-        "Select an event ID to inspect recorded facts vs. rule analysis",
+    selected_eid = ctrl_right.selectbox(
+        "Select an event ID to inspect recorded facts vs. rule analysis (or click a row in the review queue above)",
         options=all_ids_list,
         index=default_idx,
         key="inspector_event_select",
@@ -1134,6 +1163,10 @@ if not inspector_source.empty:
         ].iloc[0]
     else:
         selected_row = selected_matches.iloc[0]
+
+    drift_info = estimate_event_drift_adjustment(
+        selected_row, offsets_df, anchor_times=anchor_times
+    )
 
     left_col, right_col = st.columns(2)
     with left_col:
@@ -1158,23 +1191,36 @@ if not inspector_source.empty:
         st.json(facts_payload)
     with right_col:
         st.markdown("**System Analysis (Derived Interpretation)**")
-        st.json(
-            {
-                "timestamp_local": str(selected_row.get("timestamp_local", "")),
-                "timestamp_utc": str(selected_row.get("timestamp_utc", "")),
-                "timestamp_status": str(selected_row.get("timestamp_status", "")),
-                "timezone_check": str(selected_row.get("timezone_check", "")),
-                "review_category": str(selected_row.get("review_category", "")),
-                "temporal_flag": str(selected_row.get("temporal_flag", "")),
-                "confidence": str(selected_row.get("confidence", "None")),
-                "risk_score": int(selected_row.get("risk_score", 0))
-                if "risk_score" in selected_row.index and pd.notna(selected_row.get("risk_score"))
-                else 0,
-                "mitre_technique": str(selected_row.get("mitre_technique", "")),
-                "rule_id": str(selected_row.get("rule_id", "")),
-                "temporal_reason": str(selected_row.get("temporal_reason", "")),
-            }
-        )
+        nlp_conf_val = selected_row.get("nlp_action_confidence", 0.0)
+        analysis_payload = {
+            "timestamp_local": str(selected_row.get("timestamp_local", "")),
+            "timestamp_utc": str(selected_row.get("timestamp_utc", "")),
+            "timestamp_status": str(selected_row.get("timestamp_status", "")),
+            "timezone_check": str(selected_row.get("timezone_check", "")),
+            "review_category": str(selected_row.get("review_category", "")),
+            "temporal_flag": str(selected_row.get("temporal_flag", "")),
+            "confidence": str(selected_row.get("confidence", "None")),
+            "risk_score": int(selected_row.get("risk_score", 0))
+            if "risk_score" in selected_row.index and pd.notna(selected_row.get("risk_score"))
+            else 0,
+            "mitre_technique": str(selected_row.get("mitre_technique", "")),
+            "rule_id": str(selected_row.get("rule_id", "")),
+            "triggered_rules": str(selected_row.get("triggered_rules", "")),
+            "nlp_predicted_action": str(selected_row.get("nlp_predicted_action", "")),
+            "nlp_action_confidence": 0.0
+            if pd.isna(nlp_conf_val)
+            else float(nlp_conf_val),
+            "temporal_reason": str(selected_row.get("temporal_reason", "")),
+        }
+        if drift_info["timestamp_utc_drift_adjusted"]:
+            analysis_payload["drift_reference_source"] = drift_info["drift_reference_source"]
+            analysis_payload["estimated_source_offset_seconds"] = drift_info[
+                "estimated_source_offset_seconds"
+            ]
+            analysis_payload["timestamp_utc_drift_adjusted"] = drift_info[
+                "timestamp_utc_drift_adjusted"
+            ]
+        st.json(analysis_payload)
 
     # Human-in-the-Loop Analyst Verdict & Case Notes
     verdicts_store = st.session_state.setdefault("_analyst_verdicts", {})
@@ -1218,8 +1264,10 @@ if not inspector_source.empty:
         else str(selected_row.get("entity_key", "")).strip()
     )
     if sel_entity and "entity_key" in df.columns:
+        norm_target = _normalize_entity_series(pd.Series([sel_entity])).iloc[0]
+        norm_df_entities = _normalize_entity_series(df["entity_key"])
         related_rows = df[
-            (df["entity_key"].fillna("").astype(str).str.strip() == sel_entity)
+            (norm_df_entities == norm_target)
             & (df["event_id"].astype(str) != selected_eid)
         ]
         if not related_rows.empty:
@@ -1244,7 +1292,6 @@ if not inspector_source.empty:
                 hide_index=True,
             )
 
-offsets_df = estimate_cross_source_offsets(df, tolerance_seconds=cross_source_tol_sec)
 if not offsets_df.empty:
     with st.expander("Estimated Cross-Source Clock Offsets & MAD Anomaly Scores"):
         st.caption(
