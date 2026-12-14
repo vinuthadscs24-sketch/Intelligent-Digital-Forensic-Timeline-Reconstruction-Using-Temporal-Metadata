@@ -1,7 +1,8 @@
 # Digital Forensic Timeline Analysis — Prototype
 
 ## What it demonstrates
-- Upload-first Streamlit dashboard with built-in demo dataset picker and SHA-256 input file hashing for evidence traceability.
+- Upload-first Streamlit dashboard with **auto-schema ingestion** (Standard CSV, Plaso `psort`/`l2tcsv`, Windows Event Viewer CSV), optional **two-file merge & cross-compare**, built-in demo dataset picker, and SHA-256 input file hashing for evidence traceability.
+- **Advanced forensics (`advanced_forensics.py`):** Subsecond zero-truncation detection, Laplace-smoothed hourly behavioral surprisal (`-log2 P(h)`), and **MITRE ATT&CK®** technique mapping (`T1070.006`, `T1070.001`, `T1078`, `T1059`).
 - Vectorized timestamp parsing and UTC conversion while preserving `timestamp_original` and `timestamp_local`.
 - Flags missing timestamps, invalid timestamps, epoch-zero/future anomalies, unknown timezones (never silently guessed), and embedded timezone mismatches.
 - Rule-based temporal anomaly detection with confidence levels and rule IDs:

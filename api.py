@@ -8,6 +8,11 @@ from fastapi import FastAPI, HTTPException
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from advanced_forensics import (
+    compute_behavioral_surprisal,
+    detect_subsecond_anomalies,
+    map_mitre_attack,
+)
 from llm_summary import generate_verified_brief
 from session_analysis import (
     cluster_temporal_sessions,
@@ -108,6 +113,9 @@ def analyze_events(payload: AnalyzeRequest) -> dict[str, Any]:
             payload.events,
             reference_time=payload.reference_time,
         )
+        analyzed = detect_subsecond_anomalies(analyzed)
+        analyzed, _ = compute_behavioral_surprisal(analyzed)
+        analyzed, mitre_df = map_mitre_attack(analyzed)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Analysis failed: {exc}") from exc
 
@@ -125,6 +133,7 @@ def analyze_events(payload: AnalyzeRequest) -> dict[str, Any]:
             else 0,
         },
         "cross_source_offsets": offsets.to_dict(orient="records"),
+        "mitre_techniques": mitre_df.to_dict(orient="records"),
         "events": _serialize_events(analyzed),
     }
 

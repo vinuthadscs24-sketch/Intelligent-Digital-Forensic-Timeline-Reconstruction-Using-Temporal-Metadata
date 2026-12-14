@@ -8,6 +8,7 @@ import streamlit as st
 import plotly.express as px
 
 from evaluate import evaluate_predictions
+from ingestion import load_and_normalize_csv, merge_multi_timeline_csvs
 from timestamp_validation import validate_timestamps
 from temporal_analysis import (
     detect_temporal_conflicts,
@@ -20,6 +21,11 @@ from session_analysis import (
     compute_cross_source_mad_scores,
     compute_risk_scores,
     detect_session_sequences,
+)
+from advanced_forensics import (
+    compute_behavioral_surprisal,
+    detect_subsecond_anomalies,
+    map_mitre_attack,
 )
 from visualizations import (
     build_activity_heatmap,
@@ -145,9 +151,15 @@ _DEMO_DATASETS = {
     ),
 }
 
-uploaded = st.file_uploader(
-    "Upload forensic events (CSV)",
+u1, u2 = st.columns(2)
+uploaded = u1.file_uploader(
+    "Upload forensic events (CSV — Standard, Plaso, or Windows Event Log)",
     type=["csv"],
+)
+uploaded_secondary = u2.file_uploader(
+    "Optional: Upload 2nd timeline CSV to merge & cross-compare",
+    type=["csv"],
+    disabled=(uploaded is None),
 )
 
 demo_choice = st.selectbox(
@@ -158,6 +170,9 @@ demo_choice = st.selectbox(
 )
 
 matched_truth_path = None
+detected_formats = []
+merge_meta = None
+
 if uploaded is not None:
     try:
         raw_bytes = uploaded.getvalue()
@@ -169,8 +184,9 @@ else:
     demo_csv_path, demo_truth_path = _DEMO_DATASETS[demo_choice]
     if demo_csv_path is None:
         st.info(
-            "Please upload a CSV file (or pick a built-in demo dataset above) to begin timeline reconstruction.\n\n"
-            "**Required columns:** `event_id`, `source_type`, `event_description`, "
+            "Please upload a CSV file (Standard, Plaso `psort`/`l2tcsv`, or Windows Event CSV) "
+            "or pick a built-in demo dataset above to begin timeline reconstruction.\n\n"
+            "**Required columns (standard CSV):** `event_id`, `source_type`, `event_description`, "
             "`timestamp_original`, `timezone`  \n"
             "**Optional columns:** `entity_key`, `notes`"
         )
@@ -180,16 +196,29 @@ else:
     matched_truth_path = demo_truth_path
 
 try:
-    file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    raw_df = pd.read_csv(io.BytesIO(raw_bytes))
+    if uploaded is not None and uploaded_secondary is not None:
+        sec_bytes = uploaded_secondary.getvalue()
+        file_sha256 = hashlib.sha256(raw_bytes + sec_bytes).hexdigest()
+        raw_df, merge_meta = merge_multi_timeline_csvs(
+            raw_bytes,
+            sec_bytes,
+            primary_name=uploaded.name,
+            secondary_name=uploaded_secondary.name,
+        )
+        source_name = f"{uploaded.name} + {uploaded_secondary.name}"
+        detected_formats = [merge_meta["primary_format"], merge_meta["secondary_format"]]
+    else:
+        file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        raw_df, fmt = load_and_normalize_csv(raw_bytes)
+        detected_formats = [fmt]
 
 except Exception as e:
-    st.error(f"Could not read CSV: {e}")
+    st.error(f"Could not ingest CSV: {e}")
     st.stop()
 
 
 # -----------------------------------------
-# 3. Validate required columns
+# 3. Validate required columns & display ingestion provenance
 # -----------------------------------------
 
 required = {
@@ -210,6 +239,16 @@ if missing:
     st.stop()
 
 st.caption(f"Evidence file: `{source_name}` · SHA-256: `{file_sha256}`")
+if any(f != "standard" for f in detected_formats):
+    st.info(
+        f"Auto-schema ingestion converted format(s) `{', '.join(detected_formats)}` "
+        f"into the forensic timeline schema ({len(raw_df):,} rows)."
+    )
+if merge_meta is not None:
+    st.info(
+        f"Merged two timelines for cross-source comparison: "
+        f"`{merge_meta['primary_rows']:,}` rows + `{merge_meta['secondary_rows']:,}` rows."
+    )
 
 # -----------------------------------------
 # 3B. Optional investigator timezone override for UNKNOWN rows
@@ -338,6 +377,8 @@ if (
     mad_df = st.session_state["_cached_mad_df"]
     entity_risk_df = st.session_state["_cached_entity_risk_df"]
     sequences_df = st.session_state["_cached_sequences_df"]
+    behavioral_df = st.session_state["_cached_behavioral_df"]
+    mitre_df = st.session_state["_cached_mitre_df"]
 else:
     work_df = raw_df.copy()
     work_df["timestamp_original"] = (
@@ -379,6 +420,9 @@ else:
         st.stop()
 
     work_df = _assign_review_metadata(work_df)
+    work_df = detect_subsecond_anomalies(work_df)
+    work_df, behavioral_df = compute_behavioral_surprisal(work_df)
+    work_df, mitre_df = map_mitre_attack(work_df)
     work_df, sessions_df = cluster_temporal_sessions(
         work_df,
         gap_seconds=session_gap_sec,
@@ -395,6 +439,8 @@ else:
     st.session_state["_cached_mad_df"] = mad_df
     st.session_state["_cached_entity_risk_df"] = entity_risk_df
     st.session_state["_cached_sequences_df"] = sequences_df
+    st.session_state["_cached_behavioral_df"] = behavioral_df
+    st.session_state["_cached_mitre_df"] = mitre_df
     df = work_df
 
 timestamp_issues = df["timestamp_status"] != "OK"
@@ -1175,15 +1221,17 @@ if not offsets_df.empty:
 # 13B. Temporal Sessions, Entity Risk & Provenance Graph
 # -----------------------------------------
 
-st.subheader("Sessions, Risk Scoring, Heatmap & Provenance Graph")
+st.subheader("Sessions, Risk Scoring, Heatmap, MITRE & Provenance Graph")
 
-tab_sess, tab_risk, tab_heat, tab_graph, tab_seq = st.tabs(
+tab_sess, tab_risk, tab_heat, tab_graph, tab_seq, tab_mitre, tab_behav = st.tabs(
     [
         "Activity Sessions & Bursts",
         "Entity Risk Leaderboard",
         "Activity Heatmap",
         "Provenance Graph",
         "Post-Clock-Change Sequences",
+        "MITRE ATT&CK® Mapping",
+        "Behavioral & Subsecond Signals",
     ]
 )
 
@@ -1232,6 +1280,60 @@ with tab_seq:
             f"logon, or flagged activity within {seq_window_min:.0f} minutes."
         )
         st.dataframe(sequences_df, use_container_width=True, hide_index=True)
+
+with tab_mitre:
+    if mitre_df.empty:
+        st.info("No MITRE ATT&CK® techniques matched in the current dataset.")
+    else:
+        st.caption(
+            "Maps rule detections and Windows Security/Sysmon indicators to MITRE ATT&CK® techniques."
+        )
+        mitre_fig = px.bar(
+            mitre_df,
+            x="technique_id",
+            y="event_count",
+            color="flagged_count",
+            hover_data=["technique_name", "sample_event_ids"],
+            title="Detected & Observed MITRE ATT&CK® Techniques",
+        )
+        st.plotly_chart(mitre_fig, use_container_width=True)
+        st.dataframe(mitre_df, use_container_width=True, hide_index=True)
+
+with tab_behav:
+    subsec_hits = df[df["subsecond_anomaly"]] if "subsecond_anomaly" in df.columns else pd.DataFrame()
+    st.markdown("**Subsecond Zero-Truncation Forensics**")
+    if subsec_hits.empty:
+        st.caption("No zero-subsecond truncation anomalies detected (only evaluated within sources that emit subsecond precision).")
+    else:
+        st.warning(f"Detected {len(subsec_hits)} creation/modification record(s) with zero subsecond digits inside a subsecond-precision source.")
+        st.dataframe(
+            subsec_hits[
+                [
+                    c
+                    for c in [
+                        "event_id",
+                        "source_type",
+                        "event_description",
+                        "timestamp_original",
+                        "entity_key",
+                        "subsecond_note",
+                    ]
+                    if c in subsec_hits.columns
+                ]
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.markdown("**Information-Theoretic Hourly Surprisal (`S(h) = -log2 P(h)`)**")
+    if behavioral_df.empty:
+        st.info("No valid UTC timestamps available for hourly surprisal scoring.")
+    else:
+        st.caption(
+            "Measures how unusual each UTC hour is relative to this dataset's own empirical baseline. "
+            "Rare hours are surfaced for context without automatically flagging wrongdoing."
+        )
+        st.dataframe(behavioral_df, use_container_width=True, hide_index=True)
 
 if matched_truth_path is not None and matched_truth_path.exists():
     with st.expander("Live Ground-Truth Evaluation (Demo Dataset)"):
