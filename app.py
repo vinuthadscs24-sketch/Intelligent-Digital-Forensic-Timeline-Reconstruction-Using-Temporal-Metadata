@@ -15,6 +15,16 @@ from temporal_analysis import (
     filter_events,
     generate_investigation_report,
 )
+from session_analysis import (
+    cluster_temporal_sessions,
+    compute_cross_source_mad_scores,
+    compute_risk_scores,
+    detect_session_sequences,
+)
+from visualizations import (
+    build_before_after_comparison,
+    build_provenance_graph,
+)
 from llm_summary import generate_verified_brief
 from report_pdf import generate_pdf_report
 
@@ -196,9 +206,48 @@ if override_tz and unknown_tz_count > 0:
 # 4 & 5. Validate timestamps & detect conflicts (cached per file hash + tz override)
 # -----------------------------------------
 
+def _assign_review_metadata(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy()
+    if "temporal_flag" not in out.columns:
+        out["temporal_flag"] = "No conflict detected"
+    if "temporal_reason" not in out.columns:
+        out["temporal_reason"] = ""
+    if "timezone_check" not in out.columns:
+        out["timezone_check"] = ""
+
+    out["review_category"] = "Normal — parsed, not verified"
+    timestamp_issues_mask = out["timestamp_status"] != "OK"
+    out.loc[timestamp_issues_mask, "review_category"] = "Timestamp issue"
+
+    flag_to_cat = {
+        "Potential ordering conflict": "Ordering conflict",
+        "Related ordering conflict": "Related event — review",
+        "Duplicate candidate": "Duplicate candidate",
+        "Near-duplicate candidate": "Near-duplicate candidate",
+        "Cross-source mismatch": "Cross-source mismatch",
+        "Clock-change anchor": "Clock-change anchor",
+        "Epoch/future anomaly": "Epoch/future anomaly",
+        "Timestamp manipulation indicator": "Timestamp manipulation indicator",
+    }
+    for flag_val, cat_val in flag_to_cat.items():
+        out.loc[out["temporal_flag"] == flag_val, "review_category"] = cat_val
+
+    out["requires_review"] = timestamp_issues_mask | out["temporal_flag"].isin(
+        list(flag_to_cat.keys())
+    )
+    return out
+
+
 cache_key = (file_sha256, override_tz or "STRICT", override_reason if override_tz else "")
-if st.session_state.get("_cached_pipeline_key") == cache_key and "_cached_processed_df" in st.session_state:
+if (
+    st.session_state.get("_cached_pipeline_key") == cache_key
+    and "_cached_processed_df" in st.session_state
+):
     df = st.session_state["_cached_processed_df"]
+    sessions_df = st.session_state["_cached_sessions_df"]
+    mad_df = st.session_state["_cached_mad_df"]
+    entity_risk_df = st.session_state["_cached_entity_risk_df"]
+    sequences_df = st.session_state["_cached_sequences_df"]
 else:
     work_df = raw_df.copy()
     work_df["timestamp_original"] = (
@@ -235,98 +284,21 @@ else:
         st.error(f"Temporal analysis failed: {e}")
         st.stop()
 
+    work_df = _assign_review_metadata(work_df)
+    work_df, sessions_df = cluster_temporal_sessions(work_df)
+    mad_df = compute_cross_source_mad_scores(work_df)
+    work_df, entity_risk_df = compute_risk_scores(work_df, mad_df=mad_df)
+    sequences_df = detect_session_sequences(work_df)
+
     st.session_state["_cached_pipeline_key"] = cache_key
     st.session_state["_cached_processed_df"] = work_df
+    st.session_state["_cached_sessions_df"] = sessions_df
+    st.session_state["_cached_mad_df"] = mad_df
+    st.session_state["_cached_entity_risk_df"] = entity_risk_df
+    st.session_state["_cached_sequences_df"] = sequences_df
     df = work_df
 
-
-if "temporal_flag" not in df.columns:
-    df["temporal_flag"] = "No conflict detected"
-
-if "temporal_reason" not in df.columns:
-    df["temporal_reason"] = ""
-
-if "timezone_check" not in df.columns:
-    df["timezone_check"] = ""
-
-
-# -----------------------------------------
-# 6. Assign review categories
-# -----------------------------------------
-
-df["review_category"] = "Normal — parsed, not verified"
-
-timestamp_issues = (
-    df["timestamp_status"] != "OK"
-)
-
-df.loc[
-    timestamp_issues,
-    "review_category"
-] = "Timestamp issue"
-
-
-df.loc[
-    df["temporal_flag"] == "Potential ordering conflict",
-    "review_category",
-] = "Ordering conflict"
-
-
-df.loc[
-    df["temporal_flag"] == "Related ordering conflict",
-    "review_category",
-] = "Related event — review"
-
-
-df.loc[
-    df["temporal_flag"] == "Duplicate candidate",
-    "review_category",
-] = "Duplicate candidate"
-
-
-df.loc[
-    df["temporal_flag"] == "Near-duplicate candidate",
-    "review_category",
-] = "Near-duplicate candidate"
-
-
-df.loc[
-    df["temporal_flag"] == "Cross-source mismatch",
-    "review_category",
-] = "Cross-source mismatch"
-
-
-df.loc[
-    df["temporal_flag"] == "Clock-change anchor",
-    "review_category",
-] = "Clock-change anchor"
-
-
-df.loc[
-    df["temporal_flag"] == "Epoch/future anomaly",
-    "review_category",
-] = "Epoch/future anomaly"
-
-
-df.loc[
-    df["temporal_flag"] == "Timestamp manipulation indicator",
-    "review_category",
-] = "Timestamp manipulation indicator"
-
-
-df["requires_review"] = (
-    timestamp_issues
-    | df["temporal_flag"].isin([
-        "Timestamp manipulation indicator",
-        "Clock-change anchor",
-        "Epoch/future anomaly",
-        "Potential ordering conflict",
-        "Related ordering conflict",
-        "Cross-source mismatch",
-        "Duplicate candidate",
-        "Near-duplicate candidate",
-    ])
-)
+timestamp_issues = df["timestamp_status"] != "OK"
 
 
 # -----------------------------------------
@@ -906,6 +878,18 @@ if utc_valid.empty and local_valid.empty:
         "No parseable timestamps are available for the timeline under the current filters."
     )
 
+# D. Before vs. After Validation Order comparison
+
+if not utc_valid.empty:
+    with st.expander("Before vs. After Validation Order (Raw Local Clock vs. UTC)"):
+        cmp_fig = build_before_after_comparison(utc_valid)
+        if cmp_fig is not None:
+            st.plotly_chart(cmp_fig, use_container_width=True)
+            st.caption(
+                "Highlighted orange lines show events whose chronological order shifted "
+                "after timezone normalization to UTC."
+            )
+
 
 # -----------------------------------------
 # 12. Dedicated review queue
@@ -1077,12 +1061,68 @@ if not inspector_source.empty:
 
 offsets_df = estimate_cross_source_offsets(df)
 if not offsets_df.empty:
-    with st.expander("Estimated Cross-Source Clock Offsets"):
+    with st.expander("Estimated Cross-Source Clock Offsets & MAD Anomaly Scores"):
         st.caption(
             "Constant offsets across >=3 shared entities are treated as baseline "
-            "source clock drift rather than per-file anomalies."
+            "source clock drift; Modified Z-score (MAD) flags statistical outliers (|M| > 3.5)."
         )
         st.dataframe(offsets_df, use_container_width=True, hide_index=True)
+        if not mad_df.empty:
+            st.markdown("**Per-Entity MAD Modified Z-Scores**")
+            st.dataframe(mad_df, use_container_width=True, hide_index=True)
+
+# -----------------------------------------
+# 13B. Temporal Sessions, Entity Risk & Provenance Graph
+# -----------------------------------------
+
+st.subheader("Sessions, Risk Scoring & Provenance Graph")
+
+tab_sess, tab_risk, tab_graph, tab_seq = st.tabs(
+    [
+        "Activity Sessions & Bursts",
+        "Entity Risk Leaderboard",
+        "Provenance Graph",
+        "Post-Clock-Change Sequences",
+    ]
+)
+
+with tab_sess:
+    if sessions_df.empty:
+        st.info("No valid UTC events available for session clustering.")
+    else:
+        burst_count = int(sessions_df["is_burst"].sum())
+        st.caption(
+            f"Grouped valid UTC events using 1D time-gap clustering (60s gap threshold): "
+            f"{len(sessions_df):,} session(s), {burst_count:,} high-density burst session(s)."
+        )
+        st.dataframe(sessions_df.head(500), use_container_width=True, hide_index=True)
+
+with tab_risk:
+    if entity_risk_df.empty:
+        st.info("No entity_key values present in this dataset.")
+    else:
+        st.caption(
+            "Composite 0-100 risk score per entity combining validation issues, ordering conflicts, "
+            "timestomp indicators, clock anchors, MAD outliers, and burst membership."
+        )
+        st.dataframe(entity_risk_df.head(500), use_container_width=True, hide_index=True)
+
+with tab_graph:
+    prov_fig = build_provenance_graph(filtered_df if not filtered_df.empty else df)
+    if prov_fig is None:
+        st.info("Provenance graph requires at least one non-empty entity_key.")
+    else:
+        st.plotly_chart(prov_fig, use_container_width=True)
+
+with tab_seq:
+    if sequences_df.empty:
+        st.info("No post-clock-change suspicious sequences detected in a 30-minute window.")
+    else:
+        st.caption(
+            "Multi-step chains where a logged system clock-change anchor is followed by file, "
+            "logon, or flagged activity within 30 minutes."
+        )
+        st.dataframe(sequences_df, use_container_width=True, hide_index=True)
 
 if matched_truth_path is not None and matched_truth_path.exists():
     with st.expander("Live Ground-Truth Evaluation (Demo Dataset)"):

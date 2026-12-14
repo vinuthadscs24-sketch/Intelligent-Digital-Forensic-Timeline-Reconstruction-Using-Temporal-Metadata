@@ -10,7 +10,8 @@
   - **Ordering conflicts:** Access or modification events preceding earliest recorded creation for the same `entity_key`, plus related creation events.
   - **Cross-source mismatches:** Separates constant pairwise median clock drift across $\ge 3$ shared entities from isolated per-file anomalies.
   - **Duplicate & near-duplicate candidates:** Exact matches and configurable time-window near-duplicates without deleting records.
-- Interactive search/filtering, UTC and unverified local-time Plotly timelines, **Event Details Inspector**, dedicated review queue, live demo-dataset accuracy view, and **CSV / Markdown / PDF** exports.
+- Interactive search/filtering, UTC and unverified local-time Plotly timelines, **Before vs. After Validation Order** comparison, **Event Details Inspector**, dedicated review queue (sorted by confidence), live demo-dataset accuracy view, and **CSV / Markdown / PDF** exports.
+- **Sessions, Risk Scoring & Provenance (`session_analysis.py`, `visualizations.py`):** 1D time-gap session clustering and burst detection, adaptive **MAD Modified Z-score** cross-source outlier scoring, 0–100 composite entity/event risk scores, interactive **Entity–Source–Anomaly Provenance Graph**, and post-clock-change multi-step sequence correlation.
 - **Constrained & verifiable LLM investigator brief** (`llm_summary.py`): summarizes *only* deterministic rule outputs (via Google Gemini API, OpenAI/local Ollama, or an offline deterministic template fallback) and automatically verifies every cited `event_id` and checks against overconfident tampering claims.
 - **FastAPI REST backend** (`api.py`): exposes `/health`, `/analyze`, and `/brief` endpoints independently of Streamlit.
 - Offline ground-truth evaluation (`evaluate.py`) and log converters (`tools/evtx_to_csv.py`, `tools/plaso_to_csv.py`).
