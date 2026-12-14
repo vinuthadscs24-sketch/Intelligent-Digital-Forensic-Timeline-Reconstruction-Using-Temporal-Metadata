@@ -28,13 +28,16 @@ _OVERCONFIDENT_PHRASES = (
 def build_llm_context(
     df: pd.DataFrame,
     offsets_df: pd.DataFrame | None = None,
+    sessions_df: pd.DataFrame | None = None,
+    entity_risk_df: pd.DataFrame | None = None,
+    sequences_df: pd.DataFrame | None = None,
     max_flagged: int = 50,
 ) -> dict[str, Any]:
     """
     Build a strictly constrained, deterministic fact payload for narrative summarization.
 
-    Only verified summary statistics, cross-source offsets, and flagged event metadata
-    are included so the LLM cannot inspect unvalidated raw payloads or invent rules.
+    Only verified summary statistics, cross-source offsets, session bursts, top-risk
+    entities, sequences, and flagged event metadata are included.
     """
     total_events = int(len(df))
     valid_utc_events = int(df["timestamp_utc"].notna().sum()) if "timestamp_utc" in df.columns else 0
@@ -94,6 +97,51 @@ def build_llm_context(
                 }
             )
 
+    session_summary: dict[str, Any] = {}
+    if sessions_df is not None and not sessions_df.empty:
+        bursts = sessions_df[sessions_df["is_burst"]]
+        session_summary = {
+            "total_sessions": int(len(sessions_df)),
+            "burst_sessions": int(len(bursts)),
+            "top_bursts": [
+                {
+                    "session_id": str(r["session_id"]),
+                    "event_count": int(r["event_count"]),
+                    "duration_seconds": float(r["duration_seconds"]),
+                    "events_per_second": float(r["events_per_second"]),
+                }
+                for _, r in bursts.sort_values("events_per_second", ascending=False)
+                .head(5)
+                .iterrows()
+            ],
+        }
+
+    top_risk_entities = []
+    if entity_risk_df is not None and not entity_risk_df.empty:
+        risky = entity_risk_df[entity_risk_df["max_risk_score"] > 0].head(10)
+        for _, r in risky.iterrows():
+            top_risk_entities.append(
+                {
+                    "entity_key": str(r["entity_key"]),
+                    "max_risk_score": int(r["max_risk_score"]),
+                    "risk_level": str(r["risk_level"]),
+                    "flagged_count": int(r["flagged_count"]),
+                    "rules_triggered": str(r["rules_triggered"]),
+                }
+            )
+
+    sequence_items = []
+    if sequences_df is not None and not sequences_df.empty:
+        for _, r in sequences_df.head(10).iterrows():
+            sequence_items.append(
+                {
+                    "sequence_id": str(r["sequence_id"]),
+                    "anchor_event_id": str(r["anchor_event_id"]),
+                    "related_event_count": int(r["related_event_count"]),
+                    "pattern_summary": str(r["pattern_summary"]),
+                }
+            )
+
     return {
         "summary": {
             "total_events": total_events,
@@ -103,6 +151,9 @@ def build_llm_context(
             "flagged_included_in_context": len(flagged_items),
         },
         "cross_source_offsets": offset_items,
+        "session_summary": session_summary,
+        "top_risk_entities": top_risk_entities,
+        "post_clock_change_sequences": sequence_items,
         "flagged_events": flagged_items,
     }
 
@@ -147,15 +198,39 @@ def generate_deterministic_brief(context: dict[str, Any]) -> str:
     if not flagged:
         lines.append("")
         lines.append("No rule-based anomalies or timestamp issues were detected.")
-        return "\n".join(lines)
+    else:
+        lines.append("")
+        lines.append("**Flagged items for review:**")
+        for item in flagged:
+            cat = item["review_category"] or item["temporal_flag"] or item["timestamp_status"]
+            lines.append(
+                f"- **{item['event_id']}** ({cat}, confidence: {item['confidence']}): {item['reason']}"
+            )
 
-    lines.append("")
-    lines.append("**Flagged items for review:**")
-    for item in flagged:
-        cat = item["review_category"] or item["temporal_flag"] or item["timestamp_status"]
+    sess_sum = context.get("session_summary") or {}
+    if sess_sum:
+        lines.append("")
         lines.append(
-            f"- **{item['event_id']}** ({cat}, confidence: {item['confidence']}): {item['reason']}"
+            f"**Session clustering:** {sess_sum.get('total_sessions', 0)} session(s), "
+            f"{sess_sum.get('burst_sessions', 0)} high-density burst(s)."
         )
+
+    top_ents = context.get("top_risk_entities") or []
+    if top_ents:
+        lines.append("")
+        lines.append("**Top high-risk entities:**")
+        for ent in top_ents[:5]:
+            lines.append(
+                f"- `{ent['entity_key']}` (score: {ent['max_risk_score']}/100 {ent['risk_level']}, "
+                f"flagged: {ent['flagged_count']})"
+            )
+
+    seqs = context.get("post_clock_change_sequences") or []
+    if seqs:
+        lines.append("")
+        lines.append("**Post-clock-change sequences:**")
+        for seq in seqs[:5]:
+            lines.append(f"- **{seq['sequence_id']}**: {seq['pattern_summary']}")
 
     lines.append("")
     lines.append(
@@ -257,8 +332,18 @@ def verify_llm_summary(summary_text: str, df: pd.DataFrame) -> dict[str, Any]:
     else:
         flagged_ids = set()
 
-    # Match exact dataset IDs plus common ID-like patterns (e.g. E016, EVTX-0002, CS-011)
-    id_like_tokens = set(re.findall(r"\b(?:[A-Z]{1,6}-\d{1,6}|E\d{2,6})\b", summary_text))
+    known_entities = (
+        {str(v).strip() for v in df["entity_key"].dropna() if str(v).strip()}
+        if "entity_key" in df.columns
+        else set()
+    )
+
+    # Match exact dataset IDs plus common ID-like patterns (excluding SEQ-NNN and known entity_keys)
+    id_like_tokens = {
+        tok
+        for tok in re.findall(r"\b(?:[A-Z]{1,6}-\d{1,6}|E\d{2,6})\b", summary_text)
+        if not re.match(r"^SEQ-\d+$", tok) and (tok in all_ids or tok not in known_entities)
+    }
     exact_matches_in_text = {
         eid for eid in all_ids if re.search(rf"(?<!\w){re.escape(eid)}(?!\w)", summary_text)
     }
@@ -298,6 +383,9 @@ def verify_llm_summary(summary_text: str, df: pd.DataFrame) -> dict[str, Any]:
 def generate_verified_brief(
     df: pd.DataFrame,
     offsets_df: pd.DataFrame | None = None,
+    sessions_df: pd.DataFrame | None = None,
+    entity_risk_df: pd.DataFrame | None = None,
+    sequences_df: pd.DataFrame | None = None,
     provider: str = "deterministic",
     api_key: str = "",
     model: str = "",
@@ -311,7 +399,13 @@ def generate_verified_brief(
     - "gemini": Google Gemini REST API (falls back to deterministic if unavailable)
     - "openai": OpenAI-compatible chat completions API (falls back if unavailable)
     """
-    context = build_llm_context(df, offsets_df=offsets_df)
+    context = build_llm_context(
+        df,
+        offsets_df=offsets_df,
+        sessions_df=sessions_df,
+        entity_risk_df=entity_risk_df,
+        sequences_df=sequences_df,
+    )
     prompt = build_constrained_prompt(context)
     provider_norm = (provider or "deterministic").strip().lower()
 

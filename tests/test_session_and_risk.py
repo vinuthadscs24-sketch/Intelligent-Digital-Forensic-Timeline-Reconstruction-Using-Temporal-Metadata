@@ -10,7 +10,11 @@ from session_analysis import (
 )
 from temporal_analysis import detect_temporal_conflicts
 from timestamp_validation import validate_timestamps
-from visualizations import build_before_after_comparison, build_provenance_graph
+from visualizations import (
+    build_activity_heatmap,
+    build_before_after_comparison,
+    build_provenance_graph,
+)
 
 
 SAMPLE_CSV = Path(__file__).resolve().parent.parent / "data" / "sample_events.csv"
@@ -117,6 +121,10 @@ class TestSessionAndRisk(unittest.TestCase):
         self.assertIsNotNone(cmp_fig)
         # E010 (+00:00 at 03:32 -> 09:02 IST) shifts rank vs raw local 03:32!
         self.assertIn("shifted position", cmp_fig.layout.title.text)
+
+        heat_fig = build_activity_heatmap(scored)
+        self.assertIsNotNone(heat_fig)
+        self.assertEqual(heat_fig.data[0].type, "heatmap")
 
 
 if __name__ == "__main__":

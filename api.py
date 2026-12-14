@@ -9,6 +9,12 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from llm_summary import generate_verified_brief
+from session_analysis import (
+    cluster_temporal_sessions,
+    compute_cross_source_mad_scores,
+    compute_risk_scores,
+    detect_session_sequences,
+)
 from temporal_analysis import detect_temporal_conflicts, estimate_cross_source_offsets
 from timestamp_validation import validate_timestamps
 
@@ -130,9 +136,16 @@ def generate_brief(payload: BriefRequest) -> dict[str, Any]:
             payload.events,
             reference_time=payload.reference_time,
         )
+        analyzed, sessions_df = cluster_temporal_sessions(analyzed)
+        mad_df = compute_cross_source_mad_scores(analyzed)
+        analyzed, entity_risk_df = compute_risk_scores(analyzed, mad_df=mad_df)
+        sequences_df = detect_session_sequences(analyzed)
         brief = generate_verified_brief(
             analyzed,
             offsets_df=offsets,
+            sessions_df=sessions_df,
+            entity_risk_df=entity_risk_df,
+            sequences_df=sequences_df,
             provider=payload.provider,
             api_key=payload.api_key,
             model=payload.model,

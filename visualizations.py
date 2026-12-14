@@ -243,3 +243,78 @@ def build_before_after_comparison(df: pd.DataFrame, max_points: int = 200) -> go
         margin=dict(l=40, r=40, t=55, b=35),
     )
     return fig
+
+
+def build_activity_heatmap(df: pd.DataFrame) -> go.Figure | None:
+    """
+    Build an Hour-of-Day (UTC 00-23) x Source Type heatmap showing event volume
+    and flagged-event density per time bucket.
+    """
+    if df.empty or "timestamp_utc" not in df.columns or "source_type" not in df.columns:
+        return None
+
+    valid = df[df["timestamp_utc"].notna()].copy()
+    if valid.empty:
+        return None
+
+    valid["_hour"] = valid["timestamp_utc"].dt.hour
+    valid["_src"] = valid["source_type"].fillna("Unknown").astype(str)
+    if "requires_review" in valid.columns:
+        valid["_flagged"] = valid["requires_review"].astype(bool)
+    elif "temporal_flag" in valid.columns:
+        valid["_flagged"] = valid["temporal_flag"] != "No conflict detected"
+    else:
+        valid["_flagged"] = False
+
+    sources = sorted(valid["_src"].unique().tolist())
+    hours = list(range(24))
+
+    total_pivot = (
+        valid.pivot_table(
+            index="_src",
+            columns="_hour",
+            values="event_id",
+            aggfunc="count",
+            fill_value=0,
+        )
+        .reindex(index=sources, columns=hours, fill_value=0)
+    )
+    flagged_pivot = (
+        valid.pivot_table(
+            index="_src",
+            columns="_hour",
+            values="_flagged",
+            aggfunc="sum",
+            fill_value=0,
+        )
+        .reindex(index=sources, columns=hours, fill_value=0)
+    )
+
+    hover_text = []
+    for src in sources:
+        row_hover = []
+        for hr in hours:
+            tot = int(total_pivot.loc[src, hr])
+            flg = int(flagged_pivot.loc[src, hr])
+            row_hover.append(f"Source: {src}<br>UTC Hour: {hr:02d}:00<br>Events: {tot}<br>Flagged: {flg}")
+        hover_text.append(row_hover)
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=total_pivot.values,
+            x=[f"{h:02d}:00" for h in hours],
+            y=sources,
+            colorscale="YlOrRd",
+            text=hover_text,
+            hoverinfo="text",
+            colorbar=dict(title="Events"),
+        )
+    )
+    fig.update_layout(
+        title="Hourly Activity Heatmap (UTC Hour × Source Type)",
+        xaxis_title="UTC Hour of Day",
+        yaxis_title="Source Type",
+        height=max(320, min(650, len(sources) * 55 + 160)),
+        margin=dict(l=40, r=30, t=55, b=40),
+    )
+    return fig

@@ -134,6 +134,29 @@ class TestLlmSummary(unittest.TestCase):
             ["E012", "E013", "E014"],
         )
 
+    def test_enriched_context_with_sessions_risk_and_sequences_verifies(self):
+        from session_analysis import (
+            cluster_temporal_sessions,
+            compute_risk_scores,
+            detect_session_sequences,
+        )
+
+        analyzed = _load_analyzed_sample()
+        analyzed, sessions_df = cluster_temporal_sessions(analyzed)
+        analyzed, entity_risk_df = compute_risk_scores(analyzed)
+        sequences_df = detect_session_sequences(analyzed)
+
+        brief = generate_verified_brief(
+            analyzed,
+            sessions_df=sessions_df,
+            entity_risk_df=entity_risk_df,
+            sequences_df=sequences_df,
+            provider="deterministic",
+        )
+        self.assertIn("Session clustering:", brief["summary_text"])
+        self.assertIn("Top high-risk entities:", brief["summary_text"])
+        self.assertTrue(brief["verification"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

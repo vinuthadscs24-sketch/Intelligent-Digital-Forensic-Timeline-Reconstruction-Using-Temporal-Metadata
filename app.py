@@ -22,6 +22,7 @@ from session_analysis import (
     detect_session_sequences,
 )
 from visualizations import (
+    build_activity_heatmap,
     build_before_after_comparison,
     build_provenance_graph,
 )
@@ -44,6 +45,84 @@ st.caption(
     "Timestamp validation • Temporal analysis • "
     "Evidence review • Chronological reconstruction"
 )
+
+# -----------------------------------------
+# 1B. Sidebar analysis threshold controls
+# -----------------------------------------
+
+with st.sidebar:
+    st.header("Analysis Thresholds")
+    st.caption("Tune rule and clustering parameters live.")
+    session_gap_sec = float(
+        st.slider(
+            "Session gap (seconds)",
+            min_value=10,
+            max_value=300,
+            value=60,
+            step=10,
+            key="cfg_session_gap",
+        )
+    )
+    burst_min_events = int(
+        st.slider(
+            "Burst min events",
+            min_value=3,
+            max_value=50,
+            value=10,
+            step=1,
+            key="cfg_burst_min_events",
+        )
+    )
+    burst_rate_thresh = float(
+        st.slider(
+            "Burst rate threshold (events/sec)",
+            min_value=0.5,
+            max_value=10.0,
+            value=2.0,
+            step=0.5,
+            key="cfg_burst_rate",
+        )
+    )
+    cross_source_tol_sec = float(
+        st.slider(
+            "Cross-source tolerance (seconds)",
+            min_value=0.5,
+            max_value=30.0,
+            value=2.0,
+            step=0.5,
+            key="cfg_cross_tol",
+        )
+    )
+    near_dup_tol_sec = float(
+        st.slider(
+            "Near-duplicate window (seconds)",
+            min_value=0.0,
+            max_value=30.0,
+            value=5.0,
+            step=0.5,
+            key="cfg_near_dup_tol",
+        )
+    )
+    mad_z_thresh = float(
+        st.slider(
+            "MAD Z-score threshold",
+            min_value=2.0,
+            max_value=6.0,
+            value=3.5,
+            step=0.5,
+            key="cfg_mad_z",
+        )
+    )
+    seq_window_min = float(
+        st.slider(
+            "Clock-change sequence window (min)",
+            min_value=5,
+            max_value=120,
+            value=30,
+            step=5,
+            key="cfg_seq_win",
+        )
+    )
 
 
 # -----------------------------------------
@@ -238,7 +317,18 @@ def _assign_review_metadata(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-cache_key = (file_sha256, override_tz or "STRICT", override_reason if override_tz else "")
+cache_key = (
+    file_sha256,
+    override_tz or "STRICT",
+    override_reason if override_tz else "",
+    session_gap_sec,
+    burst_min_events,
+    burst_rate_thresh,
+    cross_source_tol_sec,
+    near_dup_tol_sec,
+    mad_z_thresh,
+    seq_window_min,
+)
 if (
     st.session_state.get("_cached_pipeline_key") == cache_key
     and "_cached_processed_df" in st.session_state
@@ -279,16 +369,25 @@ else:
         ) + overridden_note
 
     try:
-        work_df = detect_temporal_conflicts(work_df)
+        work_df = detect_temporal_conflicts(
+            work_df,
+            cross_source_tolerance_seconds=cross_source_tol_sec,
+            near_duplicate_tolerance_seconds=near_dup_tol_sec,
+        )
     except Exception as e:
         st.error(f"Temporal analysis failed: {e}")
         st.stop()
 
     work_df = _assign_review_metadata(work_df)
-    work_df, sessions_df = cluster_temporal_sessions(work_df)
-    mad_df = compute_cross_source_mad_scores(work_df)
+    work_df, sessions_df = cluster_temporal_sessions(
+        work_df,
+        gap_seconds=session_gap_sec,
+        burst_min_events=burst_min_events,
+        burst_rate_threshold=burst_rate_thresh,
+    )
+    mad_df = compute_cross_source_mad_scores(work_df, z_threshold=mad_z_thresh)
     work_df, entity_risk_df = compute_risk_scores(work_df, mad_df=mad_df)
-    sequences_df = detect_session_sequences(work_df)
+    sequences_df = detect_session_sequences(work_df, window_minutes=seq_window_min)
 
     st.session_state["_cached_pipeline_key"] = cache_key
     st.session_state["_cached_processed_df"] = work_df
@@ -1059,12 +1158,13 @@ if not inspector_source.empty:
                 hide_index=True,
             )
 
-offsets_df = estimate_cross_source_offsets(df)
+offsets_df = estimate_cross_source_offsets(df, tolerance_seconds=cross_source_tol_sec)
 if not offsets_df.empty:
     with st.expander("Estimated Cross-Source Clock Offsets & MAD Anomaly Scores"):
         st.caption(
-            "Constant offsets across >=3 shared entities are treated as baseline "
-            "source clock drift; Modified Z-score (MAD) flags statistical outliers (|M| > 3.5)."
+            f"Constant offsets across >=3 shared entities are treated as baseline "
+            f"source clock drift (tolerance: {cross_source_tol_sec:.1f}s); "
+            f"Modified Z-score (MAD) flags statistical outliers (|M| > {mad_z_thresh:.1f})."
         )
         st.dataframe(offsets_df, use_container_width=True, hide_index=True)
         if not mad_df.empty:
@@ -1075,12 +1175,13 @@ if not offsets_df.empty:
 # 13B. Temporal Sessions, Entity Risk & Provenance Graph
 # -----------------------------------------
 
-st.subheader("Sessions, Risk Scoring & Provenance Graph")
+st.subheader("Sessions, Risk Scoring, Heatmap & Provenance Graph")
 
-tab_sess, tab_risk, tab_graph, tab_seq = st.tabs(
+tab_sess, tab_risk, tab_heat, tab_graph, tab_seq = st.tabs(
     [
         "Activity Sessions & Bursts",
         "Entity Risk Leaderboard",
+        "Activity Heatmap",
         "Provenance Graph",
         "Post-Clock-Change Sequences",
     ]
@@ -1092,8 +1193,9 @@ with tab_sess:
     else:
         burst_count = int(sessions_df["is_burst"].sum())
         st.caption(
-            f"Grouped valid UTC events using 1D time-gap clustering (60s gap threshold): "
-            f"{len(sessions_df):,} session(s), {burst_count:,} high-density burst session(s)."
+            f"Grouped valid UTC events using 1D time-gap clustering ({session_gap_sec:.0f}s gap threshold): "
+            f"{len(sessions_df):,} session(s), {burst_count:,} high-density burst session(s) "
+            f"(>={burst_min_events} events at >={burst_rate_thresh:.1f} ev/s)."
         )
         st.dataframe(sessions_df.head(500), use_container_width=True, hide_index=True)
 
@@ -1107,6 +1209,13 @@ with tab_risk:
         )
         st.dataframe(entity_risk_df.head(500), use_container_width=True, hide_index=True)
 
+with tab_heat:
+    heat_fig = build_activity_heatmap(filtered_df if not filtered_df.empty else df)
+    if heat_fig is None:
+        st.info("Activity heatmap requires at least one valid UTC timestamp.")
+    else:
+        st.plotly_chart(heat_fig, use_container_width=True)
+
 with tab_graph:
     prov_fig = build_provenance_graph(filtered_df if not filtered_df.empty else df)
     if prov_fig is None:
@@ -1116,11 +1225,11 @@ with tab_graph:
 
 with tab_seq:
     if sequences_df.empty:
-        st.info("No post-clock-change suspicious sequences detected in a 30-minute window.")
+        st.info(f"No post-clock-change suspicious sequences detected in a {seq_window_min:.0f}-minute window.")
     else:
         st.caption(
-            "Multi-step chains where a logged system clock-change anchor is followed by file, "
-            "logon, or flagged activity within 30 minutes."
+            f"Multi-step chains where a logged system clock-change anchor is followed by file, "
+            f"logon, or flagged activity within {seq_window_min:.0f} minutes."
         )
         st.dataframe(sequences_df, use_container_width=True, hide_index=True)
 
@@ -1199,6 +1308,9 @@ if st.button("Generate Investigator Brief", key="generate_brief_btn"):
     st.session_state[brief_state_key] = generate_verified_brief(
         df,
         offsets_df=offsets_df,
+        sessions_df=sessions_df,
+        entity_risk_df=entity_risk_df,
+        sequences_df=sequences_df,
         provider=selected_provider,
         api_key=api_key_input,
         model=model_input,
