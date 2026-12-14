@@ -2,7 +2,13 @@ import unittest
 from pathlib import Path
 import pandas as pd
 
-from evaluate import evaluate_predictions, run_nlp_ablation_benchmark
+from evaluate import (
+    build_realistic_noisy_benchmark,
+    evaluate_nlp_ablation,
+    evaluate_predictions,
+    run_nlp_ablation_benchmark,
+    run_realistic_noisy_benchmark,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +42,22 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual(with_nlp["precision"], 1.0)
         self.assertEqual(with_nlp["exact_accuracy"], 1.0)
         self.assertGreater(ablation["f1_delta"], 0.9)
+
+    def test_realistic_noisy_benchmark_shows_non_trivial_tradeoffs_and_nlp_gain(self):
+        events_df, truth_df = build_realistic_noisy_benchmark(num_events=2000, seed=42)
+        self.assertEqual(len(events_df), 2000)
+
+        summary = run_realistic_noisy_benchmark(num_events=2000, seed=42, enable_nlp=True)
+        self.assertEqual(summary["total_evaluated"], 2000)
+        self.assertGreater(summary["fp"], 0)
+        self.assertGreater(summary["fn"], 0)
+        self.assertGreater(summary["precision"], 0.80)
+        self.assertGreater(summary["recall"], 0.80)
+        self.assertGreater(summary["events_per_second"], 100.0)
+
+        ablation = evaluate_nlp_ablation(events_df, truth_df)
+        self.assertGreater(ablation["recall_delta"], 0.0)
+        self.assertGreater(ablation["f1_delta"], 0.0)
 
 
 if __name__ == "__main__":

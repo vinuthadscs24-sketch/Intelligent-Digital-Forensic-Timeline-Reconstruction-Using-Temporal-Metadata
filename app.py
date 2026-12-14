@@ -20,6 +20,7 @@ from temporal_analysis import (
     generate_investigation_report,
 )
 from session_analysis import (
+    assign_review_metadata,
     cluster_temporal_sessions,
     compute_cross_source_mad_scores,
     compute_risk_scores,
@@ -327,36 +328,7 @@ if override_tz and unknown_tz_count > 0:
 # 4 & 5. Validate timestamps & detect conflicts (cached per file hash + tz override)
 # -----------------------------------------
 
-def _assign_review_metadata(frame: pd.DataFrame) -> pd.DataFrame:
-    out = frame.copy()
-    if "temporal_flag" not in out.columns:
-        out["temporal_flag"] = "No conflict detected"
-    if "temporal_reason" not in out.columns:
-        out["temporal_reason"] = ""
-    if "timezone_check" not in out.columns:
-        out["timezone_check"] = ""
-
-    out["review_category"] = "Normal — parsed, not verified"
-    timestamp_issues_mask = out["timestamp_status"] != "OK"
-    out.loc[timestamp_issues_mask, "review_category"] = "Timestamp issue"
-
-    flag_to_cat = {
-        "Potential ordering conflict": "Ordering conflict",
-        "Related ordering conflict": "Related event — review",
-        "Duplicate candidate": "Duplicate candidate",
-        "Near-duplicate candidate": "Near-duplicate candidate",
-        "Cross-source mismatch": "Cross-source mismatch",
-        "Clock-change anchor": "Clock-change anchor",
-        "Epoch/future anomaly": "Epoch/future anomaly",
-        "Timestamp manipulation indicator": "Timestamp manipulation indicator",
-    }
-    for flag_val, cat_val in flag_to_cat.items():
-        out.loc[out["temporal_flag"] == flag_val, "review_category"] = cat_val
-
-    out["requires_review"] = timestamp_issues_mask | out["temporal_flag"].isin(
-        list(flag_to_cat.keys())
-    )
-    return out
+_assign_review_metadata = assign_review_metadata
 
 
 cache_key = (
@@ -422,8 +394,8 @@ else:
         st.error(f"Temporal analysis failed: {e}")
         st.stop()
 
-    work_df = _assign_review_metadata(work_df)
     work_df = detect_subsecond_anomalies(work_df)
+    work_df = assign_review_metadata(work_df)
     work_df, behavioral_df = compute_behavioral_surprisal(work_df)
     work_df, mitre_df = map_mitre_attack(work_df)
     work_df, sessions_df = cluster_temporal_sessions(
@@ -521,6 +493,12 @@ near_duplicate_count = int(
     ).sum()
 )
 
+subsecond_count = (
+    int(df["subsecond_anomaly"].fillna(False).astype(bool).sum())
+    if "subsecond_anomaly" in df.columns
+    else 0
+)
+
 
 c1, c2, c3, c4 = st.columns(4)
 
@@ -541,7 +519,8 @@ st.caption(
     f"Cross-source mismatches: {cross_source_count} · "
     f"Ordering pairs: {ordering_count} primary, "
     f"{related_count} related · "
-    f"Duplicates: {duplicate_count} exact, {near_duplicate_count} near"
+    f"Duplicates: {duplicate_count} exact, {near_duplicate_count} near · "
+    f"Subsecond zero-truncation: {subsecond_count}"
 )
 
 
@@ -612,6 +591,7 @@ category_options = [
         "Cross-source mismatch",
         "Duplicate candidate",
         "Near-duplicate candidate",
+        "Subsecond truncation indicator",
         "Normal — parsed, not verified",
     ]
     if c in set(df["review_category"])
@@ -768,6 +748,11 @@ def highlight_review(row):
             "background-color: #FADBD8; color: #78281F;"
         )
 
+    elif category == "Subsecond truncation indicator":
+        style = (
+            "background-color: #E8F8F5; color: #117864;"
+        )
+
     else:
         style = ""
 
@@ -816,6 +801,10 @@ st.markdown(
     &nbsp;
     <span style="background:#F3E8FF;padding:4px 8px;border-radius:4px;">
     Near-duplicate
+    </span>
+    &nbsp;
+    <span style="background:#E8F8F5;padding:4px 8px;border-radius:4px;">
+    Subsecond truncation
     </span>
     """,
     unsafe_allow_html=True,

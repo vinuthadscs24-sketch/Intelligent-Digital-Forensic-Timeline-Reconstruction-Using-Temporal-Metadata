@@ -128,6 +128,7 @@ def evaluate_predictions(
         "exact_accuracy": float(merged["exact_match"].mean()) if len(merged) else 0.0,
         "per_class_metrics": per_class,
         "elapsed_seconds": elapsed_sec,
+        "events_per_second": (len(merged) / elapsed_sec) if elapsed_sec > 0 else 0.0,
         "mismatches": mismatches,
         "results": merged,
     }
@@ -485,12 +486,268 @@ def run_nlp_ablation_benchmark() -> dict:
     return evaluate_nlp_ablation(events_df, truth_df)
 
 
+def build_realistic_noisy_benchmark(
+    num_events: int = 2000,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Generate a larger (~2,000+ event) noisy multi-source forensic benchmark with:
+    - Two clock regimes separated by a logged Event ID 4616 clock change
+    - Clean sub-tolerance I/O jitter (±1.2s) and legitimate lifecycles / re-creations
+    - Unusual-hour normal events (02:00-04:00 UTC) for false-positive control
+    - Explicit + paraphrased anomalies across all rule categories
+    - Realistic hard boundary cases (benign latency spikes and covert sub-threshold
+      or unseen-slang anomalies) so metrics reflect real-world FP/FN trade-offs.
+    """
+    import random
+
+    rng = random.Random(seed)
+    events: list[dict] = []
+    truth: list[dict] = []
+    idx_counter = 0
+
+    def _add(
+        source_type: str,
+        desc: str,
+        ts_str: str,
+        tz: str,
+        entity: str,
+        label: str,
+        reason: str,
+        notes: str = "",
+        prefix: str = "REAL",
+    ) -> None:
+        nonlocal idx_counter
+        idx_counter += 1
+        eid = f"{prefix}-{idx_counter:05d}"
+        events.append(
+            {
+                "event_id": eid,
+                "source_type": source_type,
+                "event_description": desc,
+                "timestamp_original": ts_str,
+                "timezone": tz,
+                "entity_key": entity,
+                "notes": notes,
+            }
+        )
+        truth.append(
+            {
+                "event_id": eid,
+                "ground_truth_label": label,
+                "reason": reason,
+            }
+        )
+
+    base_t0 = pd.Timestamp("2026-11-10 06:00:00")
+    regime_switch = base_t0 + pd.Timedelta(hours=6)
+
+    # 1. Clock-change anchor separating Regime 0 (+45s drift) and Regime 1 (-120s drift)
+    _add(
+        "EventLog",
+        "The system time was changed",
+        regime_switch.strftime("%Y-%m-%d %H:%M:%S"),
+        "+00:00",
+        "WORKSTATION-01",
+        "clock_change_anchor",
+        "Logged Event ID 4616 system clock change separating drift regimes",
+        notes="Security Event ID 4616",
+    )
+
+    # 2. Realistic injected anomalies + hard FP/FN boundary cases (~120 events)
+    # Timestamp validation faults
+    for k in range(6):
+        _add("System", "USB storage state polled", "", "+05:30", f"USB-{k}", "missing_timestamp", "Blank timestamp")
+        _add(
+            "File",
+            f"cache_{k}.tmp modified",
+            "yesterday" if k % 2 == 0 else "2026-13-45 99:00:00",
+            "+00:00",
+            f"C:/Temp/cache_{k}.tmp",
+            "invalid_timestamp",
+            "Non-parseable or relative-word timestamp",
+        )
+        _add(
+            "Browser",
+            f"Visited intranet page {k}",
+            (base_t0 + pd.Timedelta(minutes=15 + k)).strftime("%Y-%m-%d %H:%M:%S"),
+            "UNKNOWN",
+            f"intranet.local/p/{k}",
+            "unknown_timezone",
+            "Explicit UNKNOWN timezone",
+        )
+
+    # Ordering conflicts (regex + paraphrased NLP + post-deletion)
+    for k in range(8):
+        ent = f"C:/Case/order_{k:02d}.docx"
+        t_cr = base_t0 + pd.Timedelta(minutes=40 + k * 7)
+        t_acc = t_cr - pd.Timedelta(minutes=4)
+        if k < 4:
+            _add("File", f"order_{k:02d}.docx accessed", t_acc.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "ordering_test", "Explicit access before creation")
+            _add("File", f"order_{k:02d}.docx created", t_cr.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "ordering_test", "Creation after earlier access")
+        else:
+            _add("File", f"order_{k:02d}.docx opened for reading", t_acc.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "ordering_test", "Paraphrased access before creation")
+            _add("File", f"order_{k:02d}.docx generated and stored on volume", t_cr.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "ordering_test", "Paraphrased creation after access")
+
+    for k in range(4):
+        ent = f"C:/Case/deleted_{k:02d}.log"
+        t_del = base_t0 + pd.Timedelta(minutes=120 + k * 5)
+        _add("File", f"deleted_{k:02d}.log created", (t_del - pd.Timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "normal", "Creation prior to deletion")
+        _add("File", f"deleted_{k:02d}.log deleted", t_del.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "normal", "Recorded deletion")
+        _add("File", f"deleted_{k:02d}.log accessed", (t_del + pd.Timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "ordering_test", "Post-deletion access without re-creation")
+
+    # Timestomp indicators (Sysmon Event ID 2 + NTFS SI vs FN)
+    for k in range(6):
+        ent = f"C:/Windows/Temp/stage_{k:02d}.exe"
+        ts = base_t0 + pd.Timedelta(minutes=160 + k * 4)
+        if k < 3:
+            _add(
+                "EventLog",
+                f"{ent} creation time changed",
+                ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "+00:00",
+                ent,
+                "timestomp",
+                "Logged Sysmon Event ID 2 creation time change",
+                notes="PreviousCreationUtcTime=2026-11-10 08:40:00 NewCreationUtcTime=2023-02-01 00:00:00",
+            )
+        else:
+            _add(
+                "NTFS",
+                f"{ent} $STANDARD_INFORMATION creation timestamp",
+                "2022-01-15 03:00:00",
+                "+00:00",
+                ent,
+                "timestomp",
+                "NTFS $SI creation precedes $FN creation",
+            )
+            _add(
+                "NTFS",
+                f"{ent} $FILE_NAME creation timestamp",
+                ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "+00:00",
+                ent,
+                "timestomp",
+                "Paired $FN creation timestamp",
+            )
+
+    # Cross-source mismatches (large anomalies across both clock regimes)
+    for k in range(6):
+        ent = f"C:/Evidence/cs_anom_{k:02d}.bin"
+        t_disk = (base_t0 if k < 3 else regime_switch) + pd.Timedelta(minutes=25 + k * 8)
+        t_log = t_disk + pd.Timedelta(hours=12 if k % 2 == 0 else -18)
+        _add("Disk", f"cs_anom_{k:02d}.bin created", t_disk.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "cross_source_mismatch", "Backdated/forward-shifted Disk record")
+        _add("EventLog", f"cs_anom_{k:02d}.bin created", t_log.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "cross_source_mismatch", "Paired EventLog record deviating from regime median")
+
+    # Exact duplicates & semantic near-duplicates
+    for k in range(4):
+        ent = f"portal_{k:02d}.example"
+        t_dup = base_t0 + pd.Timedelta(minutes=210 + k * 3)
+        _add("Browser", f"Visited https://{ent}/login", t_dup.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "duplicate_candidate", "Exact duplicate pair")
+        _add("Browser", f"Visited https://{ent}/login", t_dup.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "duplicate_candidate", "Exact duplicate pair")
+
+        t_nd = t_dup + pd.Timedelta(seconds=30)
+        _add("Browser", f"Chrome visited {ent} pid={100 + k} tab=1", t_nd.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "near_duplicate_candidate", "Semantic near-duplicate with volatile PID")
+        _add("Browser", f"Chrome visited {ent} pid={900 + k} tab=2", (t_nd + pd.Timedelta(seconds=1.5)).strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "near_duplicate_candidate", "Semantic near-duplicate within 2s")
+
+    # Hard False-Positive boundary cases: benign I/O jitter (>2s) & rapid benign user clicks
+    for k in range(3):
+        ent = f"C:/Case/heavy_io_{k:02d}.dat"
+        t_disk = base_t0 + pd.Timedelta(minutes=260 + k * 6)
+        # Baseline regime 0 drift is +45s; +48.5s is a 3.5s benign flush delay (> 2.0s tolerance)
+        t_log = t_disk + pd.Timedelta(seconds=48.5)
+        _add("Disk", f"heavy_io_{k:02d}.dat created", t_disk.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], "+00:00", ent, "normal", "Benign 3.5s flush jitter exceeding 2s rule tolerance (hard FP)")
+        _add("EventLog", f"heavy_io_{k:02d}.dat created", t_log.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], "+00:00", ent, "normal", "Benign 3.5s flush jitter exceeding 2s rule tolerance (hard FP)")
+
+    for k in range(2):
+        ent = f"rapid_click_{k:02d}.example"
+        t_click = base_t0 + pd.Timedelta(minutes=285 + k * 2)
+        _add("Browser", f"Opened dashboard {ent}", t_click.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "normal", "Benign rapid double-click within 1.2s (hard FP)")
+        _add("Browser", f"Opened dashboard {ent}", (t_click + pd.Timedelta(seconds=1.2)).strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "normal", "Benign rapid double-click within 1.2s (hard FP)")
+
+    # Hard False-Negative boundary cases: subtle 1.1s covert shift & oblique slang ordering
+    for k in range(3):
+        ent = f"C:/Case/covert_{k:02d}.dll"
+        t_disk = base_t0 + pd.Timedelta(minutes=300 + k * 4)
+        t_log = t_disk + pd.Timedelta(seconds=46.1)  # only +1.1s residual (<2.0s rule tolerance)
+        _add("Disk", f"covert_{k:02d}.dll created", t_disk.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], "+00:00", ent, "cross_source_mismatch", "Covert 1.1s sub-tolerance shift (hard FN)")
+        _add("EventLog", f"covert_{k:02d}.dll created", t_log.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], "+00:00", ent, "cross_source_mismatch", "Covert 1.1s sub-tolerance shift (hard FN)")
+
+    for k in range(2):
+        ent = f"C:/Case/slang_{k:02d}.bin"
+        t_base = base_t0 + pd.Timedelta(minutes=320 + k * 4)
+        _add("File", f"slang_{k:02d}.bin inspected in memory", t_base.strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "ordering_test", "Oblique phrasing outside regex/NB corpus (hard FN)")
+        _add("File", f"slang_{k:02d}.bin materialized on volume", (t_base + pd.Timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "ordering_test", "Oblique creation phrasing outside regex/NB corpus (hard FN)")
+
+    # 3. Fill remaining budget up to `num_events` with realistic clean multi-source activity
+    remaining = max(0, num_events - len(events))
+    # Build groups of 4 events (Disk create, EventLog create with regime drift + jitter, File access, File modify)
+    # plus occasional unusual-hour cron/login events and safe delete -> recreate cycles.
+    pair_idx = 0
+    while len(events) < num_events:
+        pair_idx += 1
+        in_regime_1 = (pair_idx % 2 == 0)
+        anchor_base = regime_switch if in_regime_1 else base_t0
+        regime_drift = -120.0 if in_regime_1 else 45.0
+        jitter = rng.uniform(-1.1, 1.1)
+
+        t_disk = anchor_base + pd.Timedelta(minutes=30 + (pair_idx % 240), seconds=rng.randint(0, 50))
+        t_log = t_disk + pd.Timedelta(seconds=regime_drift + jitter)
+        ent = f"C:/Users/analyst/docs/item_{pair_idx:04d}.txt"
+
+        if pair_idx % 15 == 0:
+            # Legitimate unusual-hour (02:00-04:00 UTC) scheduled backup/login event with unique second-level timestamps
+            night_ts = pd.Timestamp("2026-11-10 02:00:00") + pd.Timedelta(seconds=pair_idx * 17)
+            _add(
+                "System",
+                "Scheduled backup service heartbeat",
+                night_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "+00:00",
+                f"HOST-{(pair_idx % 4) + 1:02d}",
+                "unusual_time_test",
+                "Legitimate off-hours automated service activity",
+            )
+            continue
+
+        _add("Disk", f"item_{pair_idx:04d}.txt created", t_disk.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], "+00:00", ent, "normal", "Clean Disk creation")
+        if len(events) >= num_events:
+            break
+        _add("EventLog", f"item_{pair_idx:04d}.txt created", t_log.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], "+00:00", ent, "normal", "Clean EventLog creation within regime drift + jitter")
+        if len(events) >= num_events:
+            break
+        _add("File", f"item_{pair_idx:04d}.txt accessed", (t_disk + pd.Timedelta(seconds=12)).strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "normal", "Valid access after creation")
+        if len(events) >= num_events:
+            break
+        _add("File", f"item_{pair_idx:04d}.txt modified", (t_disk + pd.Timedelta(seconds=25)).strftime("%Y-%m-%d %H:%M:%S"), "+00:00", ent, "normal", "Valid modification after creation")
+
+    # Shuffle deterministically to verify order-independent reconstruction
+    combined = list(zip(events, truth))
+    rng.shuffle(combined)
+    shuffled_events = [ev for ev, _ in combined]
+    shuffled_truth = [tr for _, tr in combined]
+    return pd.DataFrame(shuffled_events), pd.DataFrame(shuffled_truth)
+
+
+def run_realistic_noisy_benchmark(
+    num_events: int = 2000,
+    seed: int = 42,
+    enable_nlp: bool = True,
+) -> dict:
+    """Run evaluation on the large noisy multi-source forensic benchmark."""
+    events_df, truth_df = build_realistic_noisy_benchmark(
+        num_events=num_events,
+        seed=seed,
+    )
+    return evaluate_predictions(events_df, truth_df, enable_nlp=enable_nlp)
+
+
 def _print_summary(summary: dict, label: str = "") -> None:
     if label:
         print(f"=== {label} ===")
     print(
         f"Evaluated events: {summary['total_evaluated']} "
-        f"in {summary['elapsed_seconds']:.3f}s"
+        f"in {summary['elapsed_seconds']:.3f}s "
+        f"({summary.get('events_per_second', 0.0):.0f} events/s)"
     )
     print(
         f"Binary review confusion matrix -> "
@@ -541,10 +798,24 @@ def main():
         action="store_true",
         help="Compare detection quality with NLP enabled vs. disabled.",
     )
+    parser.add_argument(
+        "--realistic-benchmark",
+        action="store_true",
+        help="Run the large (~2,000+ event) noisy multi-source benchmark with realistic FP/FN edge cases.",
+    )
+    parser.add_argument(
+        "--num-events",
+        type=int,
+        default=2000,
+        help="Target event count for --realistic-benchmark (default: 2000).",
+    )
     args = parser.parse_args()
 
     if args.nlp_ablation:
-        if args.inject_errors:
+        if args.realistic_benchmark:
+            events_df, truth_df = build_realistic_noisy_benchmark(num_events=args.num_events)
+            ablation = evaluate_nlp_ablation(events_df, truth_df)
+        elif args.inject_errors:
             events_df, truth_df = build_error_injection_dataset()
             ablation = evaluate_nlp_ablation(events_df, truth_df)
         elif args.events != Path("data/sample_events.csv") or args.truth != Path("data/ground_truth.csv"):
@@ -561,7 +832,10 @@ def main():
         )
         return
 
-    if args.inject_errors:
+    if args.realistic_benchmark:
+        summary = run_realistic_noisy_benchmark(num_events=args.num_events)
+        _print_summary(summary, f"Realistic Noisy Benchmark ({args.num_events} events)")
+    elif args.inject_errors:
         summary = run_error_injection_benchmark()
         _print_summary(summary, "Controlled Error-Injection Benchmark")
     else:
