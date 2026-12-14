@@ -8,7 +8,7 @@ import streamlit as st
 import plotly.express as px
 
 from evaluate import evaluate_predictions
-from ingestion import load_and_normalize_csv, merge_multi_timeline_csvs
+from ingestion import load_uploaded_evidence, merge_multi_timeline_csvs
 from timestamp_validation import validate_timestamps
 from temporal_analysis import (
     detect_temporal_conflicts,
@@ -153,12 +153,12 @@ _DEMO_DATASETS = {
 
 u1, u2 = st.columns(2)
 uploaded = u1.file_uploader(
-    "Upload forensic events (CSV — Standard, Plaso, or Windows Event Log)",
-    type=["csv"],
+    "Upload forensic events (CSV or raw Windows .evtx)",
+    type=["csv", "evtx"],
 )
 uploaded_secondary = u2.file_uploader(
-    "Optional: Upload 2nd timeline CSV to merge & cross-compare",
-    type=["csv"],
+    "Optional: Upload 2nd timeline (CSV or .evtx) to merge & cross-compare",
+    type=["csv", "evtx"],
     disabled=(uploaded is None),
 )
 
@@ -178,13 +178,13 @@ if uploaded is not None:
         raw_bytes = uploaded.getvalue()
         source_name = uploaded.name
     except Exception as e:
-        st.error(f"Could not read uploaded CSV: {e}")
+        st.error(f"Could not read uploaded file: {e}")
         st.stop()
 else:
     demo_csv_path, demo_truth_path = _DEMO_DATASETS[demo_choice]
     if demo_csv_path is None:
         st.info(
-            "Please upload a CSV file (Standard, Plaso `psort`/`l2tcsv`, or Windows Event CSV) "
+            "Please upload a file (`.evtx`, Standard CSV, Plaso `psort`/`l2tcsv`, or Windows Event CSV) "
             "or pick a built-in demo dataset above to begin timeline reconstruction.\n\n"
             "**Required columns (standard CSV):** `event_id`, `source_type`, `event_description`, "
             "`timestamp_original`, `timezone`  \n"
@@ -209,11 +209,11 @@ try:
         detected_formats = [merge_meta["primary_format"], merge_meta["secondary_format"]]
     else:
         file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        raw_df, fmt = load_and_normalize_csv(raw_bytes)
+        raw_df, fmt = load_uploaded_evidence(raw_bytes, filename=source_name)
         detected_formats = [fmt]
 
 except Exception as e:
-    st.error(f"Could not ingest CSV: {e}")
+    st.error(f"Could not ingest evidence file: {e}")
     st.stop()
 
 
@@ -1167,10 +1167,50 @@ if not inspector_source.empty:
                 "review_category": str(selected_row.get("review_category", "")),
                 "temporal_flag": str(selected_row.get("temporal_flag", "")),
                 "confidence": str(selected_row.get("confidence", "None")),
+                "risk_score": int(selected_row.get("risk_score", 0))
+                if "risk_score" in selected_row.index and pd.notna(selected_row.get("risk_score"))
+                else 0,
+                "mitre_technique": str(selected_row.get("mitre_technique", "")),
                 "rule_id": str(selected_row.get("rule_id", "")),
                 "temporal_reason": str(selected_row.get("temporal_reason", "")),
             }
         )
+
+    # Human-in-the-Loop Analyst Verdict & Case Notes
+    verdicts_store = st.session_state.setdefault("_analyst_verdicts", {})
+    file_verdicts = verdicts_store.setdefault(file_sha256, {})
+    cur_verdict_info = file_verdicts.get(
+        selected_eid, {"verdict": "Unreviewed", "note": ""}
+    )
+    verdict_options = [
+        "Unreviewed",
+        "Escalated",
+        "Needs Deeper Review",
+        "Confirmed Benign",
+    ]
+    with st.expander("Analyst Verdict & Case Notes (Human-in-the-Loop)", expanded=True):
+        vc1, vc2, vc3 = st.columns([2, 3, 1])
+        chosen_verdict = vc1.selectbox(
+            f"Verdict for `{selected_eid}`",
+            options=verdict_options,
+            index=verdict_options.index(cur_verdict_info["verdict"])
+            if cur_verdict_info["verdict"] in verdict_options
+            else 0,
+            key=f"verdict_sel_{file_sha256[:8]}_{selected_eid}",
+        )
+        chosen_note = vc2.text_input(
+            "Analyst note",
+            value=cur_verdict_info["note"],
+            placeholder="e.g. Verified against Sysmon log / expected maintenance",
+            key=f"verdict_note_{file_sha256[:8]}_{selected_eid}",
+        )
+        vc3.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        if vc3.button("Save verdict", use_container_width=True, key=f"save_verdict_{file_sha256[:8]}_{selected_eid}"):
+            file_verdicts[selected_eid] = {
+                "verdict": chosen_verdict,
+                "note": chosen_note.strip(),
+            }
+            st.success(f"Saved analyst verdict for `{selected_eid}`: {chosen_verdict}.")
 
     sel_entity = (
         ""
@@ -1461,11 +1501,22 @@ if active_brief is not None:
 st.subheader("Export Results & Report")
 
 export_all_df = df.copy()
+saved_verdicts = st.session_state.get("_analyst_verdicts", {}).get(file_sha256, {})
+export_all_df["investigator_verdict"] = (
+    export_all_df["event_id"]
+    .astype(str)
+    .map(lambda eid: saved_verdicts.get(eid, {}).get("verdict", "Unreviewed"))
+)
+export_all_df["investigator_note"] = (
+    export_all_df["event_id"]
+    .astype(str)
+    .map(lambda eid: saved_verdicts.get(eid, {}).get("note", ""))
+)
 if "timestamp_utc" in export_all_df.columns:
     export_all_df["timestamp_utc"] = export_all_df["timestamp_utc"].astype(str)
 export_flagged_df = export_all_df[export_all_df["requires_review"]].copy()
 report_md = generate_investigation_report(
-    df,
+    export_all_df,
     offsets_df=offsets_df,
     source_name=source_name,
     sha256_hex=file_sha256,
@@ -1484,7 +1535,7 @@ pdf_bytes = None
 pdf_error = ""
 try:
     pdf_bytes = generate_pdf_report(
-        df,
+        export_all_df,
         offsets_df=offsets_df,
         source_name=source_name,
         sha256_hex=file_sha256,

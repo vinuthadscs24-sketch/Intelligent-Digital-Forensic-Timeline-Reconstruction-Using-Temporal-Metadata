@@ -151,10 +151,17 @@ def generate_pdf_report(
             orig = row.get("timestamp_original", "")
             tz = row.get("timezone", "")
             reason = row.get("temporal_reason") or row.get("timestamp_status", "")
+            verdict = str(row.get("investigator_verdict", "") or "").strip()
+            note = str(row.get("investigator_note", "") or "").strip()
+            verdict_suffix = (
+                f" | Analyst: {verdict}" + (f" ({note})" if note else "")
+                if verdict and verdict != "Unreviewed"
+                else ""
+            )
             pdf.multi_cell(
                 0,
                 5,
-                _latin1_safe(f"- {eid} [{cat} | Confidence: {conf}] ({orig} {tz}): {reason}"),
+                _latin1_safe(f"- {eid} [{cat} | Confidence: {conf}{verdict_suffix}] ({orig} {tz}): {reason}"),
                 new_x="LMARGIN",
                 new_y="NEXT",
             )

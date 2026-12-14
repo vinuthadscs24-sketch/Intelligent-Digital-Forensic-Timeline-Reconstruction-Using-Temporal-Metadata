@@ -14,8 +14,8 @@ def _find_text(element, tag: str, default: str = "") -> str:
     return node.text.strip() if node is not None and node.text else default
 
 
-def convert_evtx_to_csv(evtx_path: Path, output_csv: Path) -> int:
-    """Parse EVTX XML records (requires python-evtx) and write timeline CSV rows."""
+def parse_evtx_records(evtx_path: Path) -> list[dict]:
+    """Parse EVTX XML records (requires python-evtx) into project-schema row dicts."""
     try:
         import Evtx.Evtx as evtx  # type: ignore
     except ImportError as exc:
@@ -33,6 +33,7 @@ def convert_evtx_to_csv(evtx_path: Path, output_csv: Path) -> int:
 
             event_code = _find_text(system, "EventID", "") if system is not None else ""
             channel = _find_text(system, "Channel", "EventLog") if system is not None else "EventLog"
+            computer = _find_text(system, "Computer", "") if system is not None else ""
             time_created_el = (
                 system.find(f"{EVTX_NS}TimeCreated") if system is not None else None
             )
@@ -50,6 +51,7 @@ def convert_evtx_to_csv(evtx_path: Path, output_csv: Path) -> int:
                         data_map[name] = data_el.text.strip()
 
             target_file = data_map.get("TargetFilename", "")
+            entity_key = target_file or computer
             if event_code == "2":
                 prev_utc = data_map.get("PreviousCreationUtcTime", "")
                 new_utc = data_map.get("NewCreationUtcTime", "")
@@ -58,6 +60,12 @@ def convert_evtx_to_csv(evtx_path: Path, output_csv: Path) -> int:
             elif event_code == "11":
                 desc = f"{target_file or 'File'} created"
                 notes = f"Sysmon Event ID 11 ({channel})"
+            elif event_code == "4616":
+                desc = "The system time was changed"
+                notes = f"Security Event ID 4616 ({channel})"
+            elif event_code in {"1102", "104"}:
+                desc = "The audit log was cleared"
+                notes = f"Event ID {event_code} ({channel})"
             else:
                 desc = f"Windows Event ID {event_code or 'unknown'}"
                 notes = channel
@@ -69,10 +77,16 @@ def convert_evtx_to_csv(evtx_path: Path, output_csv: Path) -> int:
                     "event_description": desc,
                     "timestamp_original": system_time,
                     "timezone": "+00:00",
-                    "entity_key": target_file,
+                    "entity_key": entity_key,
                     "notes": notes,
                 }
             )
+    return rows
+
+
+def convert_evtx_to_csv(evtx_path: Path, output_csv: Path) -> int:
+    """Parse EVTX XML records and write timeline CSV rows."""
+    rows = parse_evtx_records(evtx_path)
 
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [

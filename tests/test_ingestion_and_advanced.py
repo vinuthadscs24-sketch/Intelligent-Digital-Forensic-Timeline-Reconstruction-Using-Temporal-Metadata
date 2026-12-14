@@ -7,8 +7,9 @@ from advanced_forensics import (
     detect_subsecond_anomalies,
     map_mitre_attack,
 )
-from ingestion import load_and_normalize_csv, merge_multi_timeline_csvs
-from temporal_analysis import detect_temporal_conflicts
+from ingestion import load_and_normalize_csv, load_uploaded_evidence, merge_multi_timeline_csvs
+from report_pdf import generate_pdf_report
+from temporal_analysis import detect_temporal_conflicts, generate_investigation_report
 from timestamp_validation import validate_timestamps
 
 
@@ -101,6 +102,37 @@ class TestIngestionAndAdvanced(unittest.TestCase):
         analyzed, mitre_df = map_mitre_attack(analyzed)
         self.assertFalse(mitre_df.empty)
         self.assertIn("T1078", set(mitre_df["technique_id"]))
+
+    def test_evtx_upload_loader_and_investigator_verdict_exports(self):
+        from unittest.mock import patch
+
+        mock_rows = [
+            {
+                "event_id": "EVTX-0001",
+                "source_type": "EventLog",
+                "event_description": "The system time was changed",
+                "timestamp_original": "2026-10-25 10:00:00",
+                "timezone": "+00:00",
+                "entity_key": "HOST-1",
+                "notes": "Security Event ID 4616",
+            }
+        ]
+        with patch("ingestion.parse_evtx_records", return_value=mock_rows):
+            df_evtx, fmt = load_uploaded_evidence(b"ElfFile...", filename="security.evtx")
+        self.assertEqual(fmt, "evtx_binary")
+
+        analyzed = detect_temporal_conflicts(validate_timestamps(df_evtx))
+        analyzed["requires_review"] = analyzed["temporal_flag"] != "No conflict detected"
+        analyzed["review_category"] = analyzed["temporal_flag"]
+        analyzed["investigator_verdict"] = ["Escalated"]
+        analyzed["investigator_note"] = ["Confirmed unexpected clock jump"]
+
+        md = generate_investigation_report(analyzed)
+        self.assertIn("Analyst Verdict: Escalated", md)
+        self.assertIn("Confirmed unexpected clock jump", md)
+
+        pdf_bytes = generate_pdf_report(analyzed)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
 
 
 if __name__ == "__main__":

@@ -652,8 +652,15 @@ def generate_investigation_report(
             reason = row.get("temporal_reason") or row.get("timestamp_status", "")
             orig = row.get("timestamp_original", "")
             tz = row.get("timezone", "")
+            verdict = str(row.get("investigator_verdict", "") or "").strip()
+            note = str(row.get("investigator_note", "") or "").strip()
+            verdict_suffix = (
+                f" | Analyst Verdict: {verdict}" + (f" ({note})" if note else "")
+                if verdict and verdict != "Unreviewed"
+                else ""
+            )
             lines.append(
-                f"- **{eid}** [{cat} | Confidence: {conf}] (`{orig}` {tz}): {reason}"
+                f"- **{eid}** [{cat} | Confidence: {conf}{verdict_suffix}] (`{orig}` {tz}): {reason}"
             )
 
     return "\n".join(lines) + "\n"

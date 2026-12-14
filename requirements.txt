@@ -4,3 +4,4 @@ plotly>=5.18
 fpdf2>=2.7
 fastapi>=0.110
 uvicorn>=0.27
+python-evtx>=0.7

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+import tempfile
 import pandas as pd
 
+from tools.evtx_to_csv import parse_evtx_records
 from tools.plaso_to_csv import (
     _extract_description as _plaso_extract_description,
     _extract_timestamp as _plaso_extract_timestamp,
@@ -174,6 +176,36 @@ def load_and_normalize_csv(
     return df, fmt
 
 
+def load_uploaded_evidence(
+    raw_bytes: bytes,
+    filename: str = "uploaded.csv",
+    source_tag: str = "",
+) -> tuple[pd.DataFrame, str]:
+    """
+    Load either a binary Windows .evtx file or a CSV (Standard, Plaso, Windows Event CSV)
+    into the project's forensic timeline schema.
+    """
+    if filename.lower().endswith(".evtx"):
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".evtx", delete=False) as tmp:
+                tmp.write(raw_bytes)
+                tmp_path = Path(tmp.name)
+            rows = parse_evtx_records(tmp_path)
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        df = pd.DataFrame(rows)
+        if source_tag and not df.empty:
+            existing_notes = df["notes"].fillna("").astype(str).str.strip()
+            df["notes"] = existing_notes.where(
+                existing_notes == "", existing_notes + " | "
+            ) + f"source_file={source_tag}"
+        return df, "evtx_binary"
+
+    return load_and_normalize_csv(raw_bytes, source_tag=source_tag)
+
+
 def merge_multi_timeline_csvs(
     primary_bytes: bytes,
     secondary_bytes: bytes,
@@ -181,10 +213,14 @@ def merge_multi_timeline_csvs(
     secondary_name: str = "secondary.csv",
 ) -> tuple[pd.DataFrame, dict]:
     """
-    Normalize and merge two timeline CSV files for cross-source comparison or case diffing.
+    Normalize and merge two timeline files (.csv or .evtx) for cross-source comparison.
     """
-    df1, fmt1 = load_and_normalize_csv(primary_bytes, source_tag=Path(primary_name).name)
-    df2, fmt2 = load_and_normalize_csv(secondary_bytes, source_tag=Path(secondary_name).name)
+    df1, fmt1 = load_uploaded_evidence(
+        primary_bytes, filename=primary_name, source_tag=Path(primary_name).name
+    )
+    df2, fmt2 = load_uploaded_evidence(
+        secondary_bytes, filename=secondary_name, source_tag=Path(secondary_name).name
+    )
     merged = pd.concat([df1, df2], ignore_index=True)
     return merged, {
         "primary_rows": int(len(df1)),
